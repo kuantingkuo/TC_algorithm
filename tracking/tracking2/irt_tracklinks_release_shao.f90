@@ -50,7 +50,7 @@ close(20)
 
 !!! read and output trackslink_output
 OPEN(20,FILE=trim(input_filename2),FORM='formatted', ACTION='read')
-OPEN(30,FILE=trim(output_filename),FORM='formatted', ACTION='write')
+OPEN(30,FILE=trim(output_filename),FORM='formatted', ACTION='write', RECL=4096)
 do
 parent_track1=0
 parent_track2=0

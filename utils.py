@@ -1,8 +1,15 @@
-import numpy as np
+from functools import lru_cache
+from time import perf_counter
+
 import numba
+import numpy as np
+from scipy import ndimage
 import xarray as xr
 import yaml
-from time import perf_counter
+
+EARTH_RADIUS_KM = 6371.22
+TROPICAL_REFERENCE_LATITUDE_DEG = 15.0
+TROPICAL_KM_PER_DEGREE = 110.0
 
 class StepTimer:
     """Lightweight step timer for coarse profiling.
@@ -153,67 +160,151 @@ def vintp(var, pres, plevs):
         return single[:, np.newaxis, :, :]
     return _vintp_multi(var, pres, plevs)
 
-def _ensure_odd(n: int) -> int:
-    if n % 2 == 0:
-        return n + 1
-    return n
+@lru_cache(maxsize=32)
+def great_circle_footprint(dlat: float,
+                           dlon: float,
+                           diameter_deg: float) -> np.ndarray:
+    """Return a reusable radial footprint for a tropical great-circle distance.
+
+    The historical detection windows are specified as full widths in degrees.
+    Convert that diameter with one approximate tropical scale (110 km/degree),
+    shared by latitude and longitude, then use great-circle distance at 15 deg
+    latitude to decide which grid-cell centres lie inside the radius.
+    """
+    dlat = abs(float(dlat))
+    dlon = abs(float(dlon))
+    diameter_deg = float(diameter_deg)
+    if dlat <= 0.0 or dlon <= 0.0:
+        raise ValueError("dlat and dlon must be positive")
+    if diameter_deg <= 0.0:
+        raise ValueError("diameter_deg must be positive")
+
+    radius_km = 0.5 * diameter_deg * TROPICAL_KM_PER_DEGREE
+    angular_radius_deg = np.rad2deg(radius_km / EARTH_RADIUS_KM)
+    lat_half = int(np.ceil(angular_radius_deg / dlat))
+
+    # Bound the required zonal offsets at the poleward edge of this small
+    # tropical neighbourhood. The exact great-circle test below removes the
+    # extra candidates introduced by this conservative bound.
+    poleward_lat = TROPICAL_REFERENCE_LATITUDE_DEG + angular_radius_deg
+    km_per_lon_degree = (
+        np.deg2rad(1.0) * EARTH_RADIUS_KM
+        * np.cos(np.deg2rad(poleward_lat))
+    )
+    lon_half = int(np.ceil(radius_km / (dlon * km_per_lon_degree)))
+
+    lat_offsets = np.arange(-lat_half, lat_half + 1, dtype=np.float64) * dlat
+    lon_offsets = np.arange(-lon_half, lon_half + 1, dtype=np.float64) * dlon
+    # Put the representative tropical latitude at the midpoint of each
+    # displacement. This keeps a fixed footprint symmetric while still using
+    # spherical geometry rather than a rectangular degree box.
+    lat0 = np.deg2rad(
+        TROPICAL_REFERENCE_LATITUDE_DEG - lat_offsets[:, None] / 2.0
+    )
+    lat1 = np.deg2rad(
+        TROPICAL_REFERENCE_LATITUDE_DEG + lat_offsets[:, None] / 2.0
+    )
+    delta_lat = lat1 - lat0
+    delta_lon = np.deg2rad(lon_offsets[None, :])
+    haversine_term = (
+        np.sin(delta_lat / 2.0) ** 2
+        + np.cos(lat0) * np.cos(lat1) * np.sin(delta_lon / 2.0) ** 2
+    )
+    distances_km = 2.0 * EARTH_RADIUS_KM * np.arcsin(
+        np.sqrt(np.clip(haversine_term, 0.0, 1.0))
+    )
+    footprint = distances_km <= radius_km
+    footprint.setflags(write=False)
+    return footprint
+
+
+def _footprint_statistic(values: np.ndarray,
+                         footprint: np.ndarray,
+                         stat: str,
+                         lon_cyclic: bool) -> np.ndarray:
+    """Apply one spatial footprint without filtering any leading dimensions."""
+    if not np.issubdtype(values.dtype, np.floating):
+        values = values.astype(np.float64)
+    lon_half = footprint.shape[1] // 2
+    pad_width = [(0, 0)] * values.ndim
+    pad_width[-1] = (lon_half, lon_half)
+    padded = np.pad(values, pad_width, mode='wrap' if lon_cyclic else 'edge')
+    kernel = footprint.reshape((1,) * (values.ndim - 2) + footprint.shape)
+    valid = ~np.isnan(padded)
+
+    if stat == 'max':
+        result = ndimage.maximum_filter(
+            np.where(valid, padded, -np.inf), footprint=kernel, mode='nearest'
+        )
+    elif stat == 'min':
+        result = ndimage.minimum_filter(
+            np.where(valid, padded, np.inf), footprint=kernel, mode='nearest'
+        )
+    elif stat == 'mean':
+        weights = kernel.astype(np.int32)
+        total = ndimage.convolve(
+            np.where(valid, padded, 0.0), weights=weights, mode='nearest'
+        )
+        count = ndimage.convolve(
+            valid.astype(np.int32), weights=weights, mode='nearest'
+        )
+        result = np.full_like(total, np.nan)
+        np.divide(total, count, out=result, where=count > 0)
+    else:
+        raise ValueError(f"Unsupported stat '{stat}'")
+
+    if stat != 'mean':
+        result = np.where(
+            ndimage.maximum_filter(valid, footprint=kernel, mode='nearest'),
+            result,
+            np.nan,
+        )
+    if lon_half:
+        result = result[..., lon_half:-lon_half]
+    return result
 
 def rolling_stat(arr: xr.DataArray,
                  dlat: float,
                  dlon: float,
-                 win_lat_deg: float = 3.0,
-                 win_lon_deg: float = 3.0,
+                 diameter_deg: float = 3.0,
                  stat: str = 'min',
-                 lon_cyclic: bool = True,
-                 pad_mode_lat: str = 'edge') -> xr.DataArray:
-    """Generic degree-aware rolling statistic with padding.
+                 lon_cyclic: bool = True) -> xr.DataArray:
+    """Calculate a statistic inside a tropical great-circle footprint.
 
     Parameters
     ----------
     arr : xr.DataArray (dims must include 'lat','lon')
     dlat, dlon : grid spacing in degrees
-    win_lat_deg, win_lon_deg : target window size in degrees (approximate)
+    diameter_deg : historical full window width, converted at 110 km/degree
     stat : one of {'min','max','mean'} (nan-aware)
     lon_cyclic : if True, wrap lon when padding
-    pad_mode_lat : padding mode for latitude (passed to xarray.DataArray.pad)
 
     Returns
     -------
-    xr.DataArray with same shape as input (time, lat, lon) after trimming pad.
+    xr.DataArray with the same dimensions and coordinates as the input.
     """
     if 'lat' not in arr.dims or 'lon' not in arr.dims:
         raise ValueError("Input array must have 'lat' and 'lon' dimensions")
-    # Derive window sizes in grid points (ensure odd)
-    nlat = _ensure_odd(max(1, int(np.round(win_lat_deg / dlat))))
-    nlon = _ensure_odd(max(1, int(np.round(win_lon_deg / dlon))))
-    plat = nlat // 2
-    plon = nlon // 2
-    lon_pad = (plon, plon)
-    lat_pad = (plat, plat)
-    pad_kwargs = {}
-    pad_kwargs['lon'] = lon_pad
-    pad_kwargs['lat'] = lat_pad
-    arrpad = arr.pad(**pad_kwargs, mode='wrap' if lon_cyclic else 'edge')
-    # Latitude padding uses separate mode if specified and differs from lon
-    if pad_mode_lat != 'edge':
-        # Re-pad latitude only if a different mode requested
-        arrpad = xr.concat([
-            arrpad.isel(lat=slice(plat, None)),  # placeholder to keep dims if needed
-        ], dim='lat')  # minimal; currently pad_mode_lat variations not implemented deeply
-    roll = arrpad.rolling(lat=nlat, lon=nlon, center=True)
-    stat_map = {
-        'min': np.nanmin,
-        'max': np.nanmax,
-        'mean': np.nanmean
-    }
-    if stat not in stat_map:
+    if stat not in {'min', 'max', 'mean'}:
         raise ValueError(f"Unsupported stat '{stat}'")
-    out = roll.reduce(stat_map[stat])
-    # Trim back to original size
-    out = out.isel(lat=slice(plat, -plat if plat > 0 else None), lon=slice(plon, -plon if plon > 0 else None))
-    # Align coordinates with original
-    out = out.assign_coords(lat=arr.lat, lon=arr.lon)
-    return out
+    footprint = great_circle_footprint(dlat, dlon, diameter_deg)
+    output_dtype = arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float64
+    out = xr.apply_ufunc(
+        _footprint_statistic,
+        arr,
+        input_core_dims=[['lat', 'lon']],
+        output_core_dims=[['lat', 'lon']],
+        kwargs={
+            'footprint': footprint,
+            'stat': stat,
+            'lon_cyclic': lon_cyclic,
+        },
+        dask='parallelized',
+        output_dtypes=[output_dtype],
+        dask_gufunc_kwargs={'allow_rechunk': True},
+        keep_attrs=True,
+    )
+    return out.transpose(*arr.dims).assign_coords(lat=arr.lat, lon=arr.lon)
 
 def latpad(arr, dlat, pad_deg: float = 3.0):
     """Add polar mirror padding for scalar fields.

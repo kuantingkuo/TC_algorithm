@@ -9,6 +9,8 @@ import shutil
 from concurrent.futures import ProcessPoolExecutor
 from windspharm.standard import VectorWind
 
+DETECTION_PADDING_DEG = 3.5
+
 def irt_params(h0):
     """
     Extract parameters from the dataset and return them as a dictionary.
@@ -183,9 +185,13 @@ def _compute_features_time_batch_from_dataset(ds_batch, invert_vorticity_SH):
         slp_da = slp.transpose('time','lat','lon')
         ps_da = ps.transpose('time','lat','lon')
         ds_out = TC_detect(
-            latpad(vort_da, dlat),
-            uvlatpad(u850_da, dlat), uvlatpad(u300_da, dlat), uvlatpad(v850_da, dlat), uvlatpad(v300_da, dlat),
-            latpad(slp_da, dlat), latpad(ps_da, dlat), dlat, dlon
+            latpad(vort_da, dlat, DETECTION_PADDING_DEG),
+            uvlatpad(u850_da, dlat, DETECTION_PADDING_DEG),
+            uvlatpad(u300_da, dlat, DETECTION_PADDING_DEG),
+            uvlatpad(v850_da, dlat, DETECTION_PADDING_DEG),
+            uvlatpad(v300_da, dlat, DETECTION_PADDING_DEG),
+            latpad(slp_da, dlat, DETECTION_PADDING_DEG),
+            latpad(ps_da, dlat, DETECTION_PADDING_DEG), dlat, dlon
         )
         out_list.append(ds_out)
     return xr.concat(out_list, dim='time')

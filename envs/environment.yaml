@@ -4,6 +4,7 @@ channels:
 dependencies:
   - python=3.10
   - numpy=1.26.4
+  - scipy
   - xarray=2025.6.1
   - dask=2025.5.1
   - netcdf4=1.7.2

@@ -48,6 +48,11 @@ logs and output checksums. Resume with `bash run.sh execute --run /path/to/run`.
 A Slurm run must be resumed inside its allocation or by resubmitting its generated
 job script.
 
+Detection neighbourhoods are radial rather than rectangular latitude/longitude
+boxes. The historical 3°, 5° and 7° full widths use one approximate tropical
+conversion of 110 km per degree for both coordinates, giving great-circle
+diameters of about 330, 550 and 770 km at a representative latitude of 15°.
+
 Results are under
 `output_path/<case>/[<initialization>/]<run_id>/results/<case>/`:
 

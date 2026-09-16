@@ -15,20 +15,20 @@ def TC_detect(vort, u850, u300, v850, v300, slp, ps, dlat, dlon):
     fine = os.environ.get('PROFILE_FINE', '0') == '1'
     timer = StepTimer(enabled=fine)
 
-    # Rolling statistics using unified degree-aware function
-    maxvort = _clip_lat(rolling_stat(vort, dlat, dlon, win_lat_deg=3, win_lon_deg=3, stat='max')); timer.mark('roll_max_vort')
+    # Radial statistics use one tropical great-circle distance for both axes.
+    maxvort = _clip_lat(rolling_stat(vort, dlat, dlon, diameter_deg=3, stat='max')); timer.mark('roll_max_vort')
 
     speed850 = np.hypot(u850, v850); timer.mark('compute_speed850')
-    maxV850 = _clip_lat(rolling_stat(speed850, dlat, dlon, win_lat_deg=3, win_lon_deg=3, stat='max')); timer.mark('roll_max_V850')
+    maxV850 = _clip_lat(rolling_stat(speed850, dlat, dlon, diameter_deg=3, stat='max')); timer.mark('roll_max_V850')
 
     # 300 hPa wind speed (no rolling)
     maxV300 = _clip_lat(np.hypot(u300, v300)); timer.mark('compute_speed300')
 
-    # Surface pressure minima (~5° window)
-    minps = _clip_lat(rolling_stat(ps, dlat, dlon, win_lat_deg=5, win_lon_deg=5, stat='min')); timer.mark('roll_min_ps')
+    # Surface pressure minima (~550 km diameter)
+    minps = _clip_lat(rolling_stat(ps, dlat, dlon, diameter_deg=5, stat='min')); timer.mark('roll_min_ps')
 
-    # Sea-level pressure anomaly (~7° mean window)
-    slp_mean = rolling_stat(slp, dlat, dlon, win_lat_deg=7, win_lon_deg=7, stat='mean'); timer.mark('roll_mean_slp')
+    # Sea-level pressure anomaly (~770 km diameter)
+    slp_mean = rolling_stat(slp, dlat, dlon, diameter_deg=7, stat='mean'); timer.mark('roll_mean_slp')
     slplow = _clip_lat(slp) - _clip_lat(slp_mean); timer.mark('compute_slplow')
 
     ps = _clip_lat(ps)

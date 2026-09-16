@@ -112,7 +112,8 @@ ELSE
   STOP
 ENDIF
 
-OPEN(20,FILE=trim(output_filename),FORM='formatted', ACTION='write')
+! Keep each list-directed object record on one physical line across compilers.
+OPEN(20,FILE=trim(output_filename),FORM='formatted', ACTION='write', RECL=4096)
 OPEN(30,FILE=trim(mask_filename),FORM='unformatted',ACTION='write',ACCESS='direct',recl=lrec)
 
 ! if not first iteration, read in the coarse velocity field

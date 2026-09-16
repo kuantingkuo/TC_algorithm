@@ -79,8 +79,11 @@ CHARACTER (len=90), PARAMETER   :: output2_filename = "irt_tracks_nohead_output.
 !CHARACTER (len=90), PARAMETER   :: output5_filename = "irt_tracks_nohead_maxarea_output.txt"
 
 OPEN(10,FILE=trim(input_filename),FORM='formatted', ACTION='read')
-OPEN(20,FILE=trim(output_filename),FORM='formatted', ACTION='write')
-OPEN(30,FILE=trim(output2_filename),FORM='formatted', ACTION='write')
+OPEN(20,FILE=trim(output_filename),FORM='formatted', ACTION='write', RECL=4096)
+! This file is sorted as text before irt_trackmask reads it. Some compilers
+! otherwise wrap list-directed records at 80 columns, turning one track row
+! into multiple physical lines and corrupting the external sort.
+OPEN(30,FILE=trim(output2_filename),FORM='formatted', ACTION='write', RECL=4096)
 !OPEN(40,FILE=trim(output3_filename),FORM='formatted', ACTION='write') !temporary
 !OPEN(50,FILE=trim(output4_filename),FORM='formatted', ACTION='write')
 !OPEN(60,FILE=trim(output5_filename),FORM='formatted', ACTION='write')

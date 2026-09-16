@@ -11,7 +11,7 @@ from .config import ROOT, resolve
 
 
 def check_python_dependencies(cfg):
-    modules = ('yaml', 'numpy', 'xarray', 'numba', 'windspharm.standard',
+    modules = ('yaml', 'numpy', 'scipy', 'xarray', 'numba', 'windspharm.standard',
                'netCDF4', 'h5netcdf', 'dask')
     if cfg['runtime']['preproc_format'] == 'zarr':
         modules += ('zarr',)

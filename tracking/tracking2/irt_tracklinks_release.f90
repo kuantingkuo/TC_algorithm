@@ -67,7 +67,7 @@ CHARACTER (len=90), PARAMETER   :: input_filename = "irt_tracks_output.txt"
 CHARACTER (len=90), PARAMETER   :: output_filename = "irt_tracklinks_output.txt"
 
 OPEN(10,FILE=trim(input_filename),FORM='formatted', ACTION='read')
-OPEN(20,FILE=trim(output_filename),FORM='formatted', ACTION='write')
+OPEN(20,FILE=trim(output_filename),FORM='formatted', ACTION='write', RECL=4096)
 
 counter=1 ! counter of tracks in memory
 lvl=1     ! 1 or 2, level of actual record (3-lvl for precious record)
@@ -227,5 +227,4 @@ ENDDO
  CLOSE(10)
 
 END PROGRAM irt_tracklinks
-
 

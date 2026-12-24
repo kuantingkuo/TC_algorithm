@@ -1,0 +1,20 @@
+# Example dataset configuration for pressure-level data (e.g. ERA5, CMIP6).
+# Replace paths, variable names, and expected_interval_hours to match your files.
+dataset:
+  adapter: pressure_levels
+  atmosphere:
+    - '{root}/{case}/plev/*.nc'
+  sst:
+    - '{root}/{case}/sfc/*.nc'
+  allow_descending_lat: true
+  expected_interval_hours: 6
+  rename:
+    latitude: lat
+    longitude: lon
+    level: lev
+    u: U
+    v: V
+    sp: PS
+    msl: PSL
+    sst: SST
+min_lifetime_hours: 36

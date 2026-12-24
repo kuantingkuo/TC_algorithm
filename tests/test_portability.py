@@ -275,19 +275,26 @@ def test_netcdf_preprocessing_does_not_require_zarr(dataset, monkeypatch):
     assert 'zarr' not in imported
 
 
-def test_hpc_profiles_select_netcdf_preprocessing(dataset):
+def test_hpc_profiles_select_netcdf_preprocessing(dataset, tmp_path):
     _, cfg = dataset
     cfg['runtime']['preproc_format'] = 'zarr'
     for site in ('forerunner1', 'taiwania3'):
-        result = resolve([ROOT / 'config.yaml', ROOT / 'configs' / 'sites' / f'{site}.yaml'])
+        result = resolve(
+            [ROOT / 'config.yaml', ROOT / 'configs' / 'sites' / f'{site}.yaml'],
+            {'cases': ['sample'], 'output_path': str(tmp_path)},
+        )
         assert result['runtime']['preproc_format'] == 'netcdf'
 
 
 def test_f1_hindcasts_expand_to_independent_targets(tmp_path):
-    cfg = resolve([
-        ROOT / 'config.yaml',
-        ROOT / 'configs' / 'sites' / 'forerunner1.yaml',
-    ])
+    cfg = resolve(
+        [
+            ROOT / 'config.yaml',
+            ROOT / 'configs' / 'sites' / 'forerunner1.yaml',
+            ROOT / 'configs' / 'experiments' / 'taiesm_talim_f1.yaml',
+        ],
+        {'output_path': str(tmp_path), 'scheduler': {'account': 'TEST_PROJ'}},
+    )
     targets = execution_targets(cfg)
     assert len(targets) == 12
     assert ('f02.F2000.Tai-Talim.CAPT.hi01', 'hist.0907') in targets
@@ -298,16 +305,13 @@ def test_f1_hindcasts_expand_to_independent_targets(tmp_path):
     assert cfg['runtime']['cpus'] == 112
     assert cfg['runtime']['detection_workers'] == 'auto'
     assert cfg['runtime']['detection_parallel_point_budget'] == 25_000_000
-    assert cfg['scheduler'] == {
-        'backend': 'slurm',
-        'account': 'MST113255',
-        'partition': 'ct112',
-        'qos': 'normal',
-        'time': '08:00:00',
-        'memory': '450G',
-        'array_limit': 1,
-    }
-    cfg['output_path'] = str(tmp_path)
+    assert cfg['scheduler']['backend'] == 'slurm'
+    assert cfg['scheduler']['account'] == 'TEST_PROJ'
+    assert cfg['scheduler']['partition'] == 'ct112'
+    assert cfg['scheduler']['qos'] == 'normal'
+    assert cfg['scheduler']['time'] == '08:00:00'
+    assert cfg['scheduler']['memory'] == '450G'
+    assert cfg['scheduler']['array_limit'] == 1
     script = generate_job(cfg, [tmp_path / f'run-{i}' for i in range(len(targets))])
     job = script.read_text()
     assert '#SBATCH --partition=ct112' in job
@@ -451,3 +455,214 @@ def test_empty_detection_writes_zero_tc_count(dataset, tmp_path, monkeypatch):
     with xr.open_dataset(out / 'TC.nc') as result:
         assert not result.TC.values.any()
     assert '365_day_calendar' not in (out / 'irt_tracks_mask.ctl').read_text()
+
+
+def test_scratch_root_isolates_initializations_and_tracking_symlink(dataset, tmp_path, monkeypatch):
+    from tcflow.tracking import run as track_run
+    ds, cfg = dataset
+    scratch = tmp_path / 'scratch'
+    cfg['runtime']['scratch_root'] = str(scratch)
+    run_a = prepare(cfg, 'sample', initialization='hist.0907')
+    run_b = prepare(cfg, 'sample', initialization='hist.0908')
+    cfg_a = resolve([run_a / 'work' / 'resolved_config.yaml'])
+    cfg_b = resolve([run_b / 'work' / 'resolved_config.yaml'])
+    assert cfg_a['_work_dir'] != cfg_b['_work_dir']
+    assert 'hist.0907' in cfg_a['_work_dir']
+    assert 'hist.0908' in cfg_b['_work_dir']
+    # Verify tracking symlink resolves to run_a's TC.nc even under separate scratch_root.
+    build_dir = tmp_path / 'build'
+    build_dir.mkdir()
+    (run_a / '.irt_build_dir').write_text(str(build_dir))
+    ds[['TS']].rename(TS='TC').assign(TC=xr.zeros_like(ds.TS)).to_netcdf(run_a / 'sample.TC.nc')
+    monkeypatch.setattr('tcflow.tracking.ready', lambda path: True)
+    track_run(cfg_a)
+    assert (run_a / 'irt_objects_mask.dat').is_file()
+
+
+def test_runtime_scratch_envvar_preserved_and_resolved(dataset, tmp_path, monkeypatch):
+    from tcflow.config import resolve_runtime_dir
+    _, cfg = dataset
+    monkeypatch.delenv('TC_TEST_SLURM_TMPDIR', raising=False)
+    path = tmp_path / 'cfg.yaml'
+    cfg['runtime']['scratch_root'] = '$TC_TEST_SLURM_TMPDIR'
+    write(path, cfg)
+    resolved = resolve([path])
+    assert resolved['runtime']['scratch_root'] == '$TC_TEST_SLURM_TMPDIR'
+    run = prepare(resolved, 'sample')
+    frozen = resolve([run / 'work' / 'resolved_config.yaml'])
+    assert frozen['_work_dir'].startswith('$TC_TEST_SLURM_TMPDIR')
+    with pytest.raises(RuntimeError, match='unset'):
+        resolve_runtime_dir(frozen['_work_dir'])
+    monkeypatch.setenv('TC_TEST_SLURM_TMPDIR', str(tmp_path / 'node_nvme'))
+    expanded = resolve_runtime_dir(frozen['_work_dir'])
+    assert expanded.startswith(str((tmp_path / 'node_nvme').resolve()))
+
+
+def test_reprepare_clears_stale_receipts_and_preproc(dataset):
+    _, cfg = dataset
+    run = prepare(cfg, 'sample')
+    receipt = run / 'work' / 'detect.done.json'
+    receipt.write_text('{"sample.TC.nc": "old"}')
+    stale_preproc = run / 'work' / 'preproc' / 'sample_preproc_tmp.nc'
+    stale_preproc.parent.mkdir(parents=True, exist_ok=True)
+    stale_preproc.write_text('stale')
+    prepare(cfg, 'sample')
+    assert not receipt.exists()
+    assert not stale_preproc.exists()
+
+
+def test_vertical_slice_includes_bottom_level():
+    from tc_algorithm import _compute_features_time_batch_from_dataset
+    time = np.array(['2001-01-01T00'], dtype='datetime64[h]')
+    lat = np.linspace(-90, 90, 91)
+    lon = np.arange(0, 360, 2.0)
+    u = np.zeros((1, 2, 91, 180), dtype=np.float32)
+    v = np.zeros((1, 2, 91, 180), dtype=np.float32)
+    u[:, 0, :, :] = 5.0   # 300 hPa
+    u[:, 1, :, :] = 20.0  # 850 hPa (bottom level)
+    ds = xr.Dataset(
+        data_vars={
+            'U': (('time', 'lev', 'lat', 'lon'), u),
+            'V': (('time', 'lev', 'lat', 'lon'), v),
+            'PS': (('time', 'lat', 'lon'), np.full((1, 91, 180), 100000.0, dtype=np.float32)),
+            'PSL': (('time', 'lat', 'lon'), np.full((1, 91, 180), 100000.0, dtype=np.float32)),
+            'hyam': (('lev',), np.array([0.3, 0.85], dtype=np.float32)),
+            'hybm': (('lev',), np.array([0.0, 0.0], dtype=np.float32)),
+            'P0': ((), np.float32(100000.0)),
+        },
+        coords={'time': time, 'lev': [300.0, 850.0], 'lat': lat, 'lon': lon},
+    )
+    out = _compute_features_time_batch_from_dataset(ds, invert_vorticity_SH=True)
+    # Previously slice(k1_850, k2_850) dropped level 1 and returned 5.0 instead of 20.0!
+    assert np.allclose(out['V850'].values, 20.0, atol=1e-4)
+    assert np.allclose(out['V300'].values, 5.0, atol=1e-4)
+
+
+def test_pressure_levels_descending_lat_and_6hourly(tmp_path):
+    time = np.array(['2001-01-01T00', '2001-01-01T06', '2001-01-01T12'], dtype='datetime64[h]')
+    coords = dict(time=time, lev=[300.0, 850.0], lat=np.linspace(90, -90, 91), lon=np.arange(0, 360, 2.0))
+    ds = xr.Dataset(coords=coords)
+    ds['lev'].attrs['units'] = 'hPa'
+    for name, val, units in [('U', 10.0, 'm s-1'), ('V', 0.0, 'm s-1')]:
+        ds[name] = xr.DataArray(np.full((3, 2, 91, 180), val, dtype='float32'),
+                                dims=('time', 'lev', 'lat', 'lon'), attrs={'units': units})
+    for name, val, units in [('PS', 100000.0, 'Pa'), ('PSL', 100000.0, 'Pa'), ('SST', 300.0, 'K')]:
+        ds[name] = xr.DataArray(np.full((3, 91, 180), val, dtype='float32'),
+                                dims=('time', 'lat', 'lon'), attrs={'units': units})
+    src = tmp_path / 'era5.nc'
+    ds.to_netcdf(src)
+    cfg_file = tmp_path / 'cfg.yaml'
+    write(cfg_file, {
+        'case': 'era5',
+        'output_path': str(tmp_path / 'out'),
+        'dataset': {
+            'adapter': 'pressure_levels',
+            'atmosphere': str(src),
+            'allow_descending_lat': True,
+            'expected_interval_hours': 6,
+        },
+        'min_lifetime_hours': 36,
+    })
+    cfg = resolve([cfg_file])
+    report = validate(cfg, 'era5')
+    assert report['adapter'] == 'pressure_levels'
+    assert report['interval_hours'] == 6
+    with open_input(cfg, 'era5', decode_cf=True) as opened:
+        assert opened.lat.values[0] == -90.0 and opened.lat.values[-1] == 90.0
+
+
+def test_psl_present_does_not_require_t_q_z3(dataset, tmp_path):
+    ds, cfg = dataset
+    ds = ds.drop_vars(['T', 'Q', 'Z3'])
+    ds['PSL'] = xr.DataArray(np.full((2, 91, 180), 100000.0, dtype='float32'),
+                             dims=('time', 'lat', 'lon'), attrs={'units': 'Pa'})
+    src = tmp_path / 'with_psl.nc'
+    ds.to_netcdf(src)
+    cfg['dataset']['atmosphere'] = str(src)
+    report = validate(cfg, 'sample')
+    assert 'PSL' in report['variables']
+
+
+def test_slurm_flexible_options_and_extra_sbatch(dataset, tmp_path):
+    _, cfg = dataset
+    cfg['scheduler'].update(
+        backend='slurm',
+        require_account=False,
+        require_partition=False,
+        account=None,
+        partition=None,
+        memory=None,
+        extra_sbatch=['--exclusive', '--constraint=avx512'],
+    )
+    script = generate_job(cfg, [tmp_path / 'run1'])
+    text = script.read_text()
+    subprocess.run(['bash', '-n', str(script)], check=True)
+    assert '--account=' not in text
+    assert '--partition=' not in text
+    assert '--mem=' not in text
+    assert '#SBATCH --exclusive' in text
+    assert '#SBATCH --constraint=avx512' in text
+    assert 'export HDF5_USE_FILE_LOCKING=FALSE' in text
+
+
+def test_build_compiler_defaults_and_module_redirection():
+    from tcflow.build import default_compiler_flags, module_setup
+    assert '-mcmodel=large' not in default_compiler_flags('gfortran')
+    assert '-O2' in default_compiler_flags('flang')
+    assert '-O2' in default_compiler_flags('ifx')
+    assert '-O2' in default_compiler_flags('nvfortran')
+    setup = module_setup({'module_purge': True, 'load_modules': ['foo']})
+    assert 'MODULES_PAGER=cat' in setup
+    assert 'module load foo >&2' in setup
+
+
+def test_portable_lock_blocks_and_recovers_dead_local_pid(tmp_path):
+    from tcflow.locking import LockBusyError, portable_lock
+    lock_file = tmp_path / 'test.lock'
+    with portable_lock(lock_file, blocking=False):
+        with pytest.raises(LockBusyError):
+            with portable_lock(lock_file, blocking=False):
+                pass
+    assert not lock_file.exists()
+    # Simulate a stale lock from a dead PID on the same host.
+    import socket
+    lock_file.write_text(json.dumps({'pid': 99999999, 'hostname': socket.gethostname()}))
+    with portable_lock(lock_file, blocking=False) as acquired:
+        assert acquired is True
+    assert not lock_file.exists()
+
+
+def test_source_signature_ignores_unrelated_root_py_files(tmp_path):
+    from tcflow.workflow import source_signature
+    sig = source_signature()
+    assert 'tc_algorithm.py' in sig
+    assert 'tracking/tracking2/irt_tracklinks_release_shao.f90' in sig
+    assert 'tracking/tracking2/irt_tracklinks_release.f90' not in sig
+
+
+def test_run_sh_supports_tc_python_override(dataset, tmp_path):
+    _, cfg = dataset
+    config = tmp_path / 'launcher.yaml'
+    write(config, cfg)
+    env = os.environ.copy()
+    env['TC_PYTHON'] = sys.executable
+    result = subprocess.run(
+        ['bash', str(ROOT / 'run.sh'), 'inspect-input', '--config', str(config)],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_lifetime_single_pass_filter_and_english_ctl(tmp_path):
+    from TC_lifetime import filter_tc_mask, _format_grads_start_time, _format_grads_tstep
+    mask = np.array([0, 1, 2, 3, 2, 0, 5], dtype=np.float32)
+    filtered = filter_tc_mask(np.array([2, 5], dtype=np.float32), mask)
+    np.testing.assert_array_equal(filtered, np.array([0, 0, 2, 0, 2, 0, 5], dtype=np.float32))
+    t0 = xr.DataArray(np.datetime64('2017-09-03T06:00'))
+    assert _format_grads_start_time(t0) == '06:00Z03SEP2017'
+    assert _format_grads_tstep(6) == '6hr'
+    assert _format_grads_tstep(1) == '1hr'

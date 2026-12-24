@@ -4,25 +4,22 @@
 
 PROGRAM irt_objects
 
+USE, INTRINSIC :: ISO_FORTRAN_ENV, ONLY: ERROR_UNIT
 USE irt_tools
 USE irt_parameters, ONLY: domainsize_x, domainsize_y, lperiodic_x, lperiodic_y, &
     n_fields, time_steps, nt_bins, nx_bins, ny_bins, threshold, &
-    minimum_size, max_no_of_cells, miss
+    minimum_size, miss, load_irt_parameters
 
 IMPLICIT NONE
 
-INTEGER              :: lrec
+INTEGER              :: lrec, max_cells_alloc, ncid, varid
 
 INTEGER              :: ii, ij,ix,iy,idx,idy
-REAL                 :: readdata(domainsize_x,domainsize_y)
-!REAL, ALLOCATABLE    :: input_field(:,:,:)
-!REAL, ALLOCATABLE    :: overlay_field(:,:)
-!INTEGER, ALLOCATABLE :: event_number(:,:,:)
-!LOGICAL, ALLOCATABLE :: occupied(:,:)
-REAL                 :: input_field(domainsize_x,domainsize_y,n_fields+1)
-REAL                 :: overlay_field(domainsize_x,domainsize_y)
-INTEGER              :: event_number(domainsize_x,domainsize_y,3)
-LOGICAL              :: occupied(domainsize_x,domainsize_y)
+REAL, ALLOCATABLE    :: readdata(:,:)
+REAL, ALLOCATABLE    :: input_field(:,:,:)
+REAL, ALLOCATABLE    :: overlay_field(:,:)
+INTEGER, ALLOCATABLE :: event_number(:,:,:)
+LOGICAL, ALLOCATABLE :: occupied(:,:)
 
 INTEGER              :: i,j,i_prev,i_act,c,t,it,fileid
 INTEGER              :: counter_actual, counter_previous, counter_mixed
@@ -31,34 +28,34 @@ LOGICAL              :: delete_cell
 REAL                 :: totarea_sum
 
 ! for cell statistics
-REAL                 :: totarea(max_no_of_cells,2)
-REAL                 :: field_mean(max_no_of_cells,2,n_fields+1)
-REAL                 :: field_min(max_no_of_cells,2,n_fields+1)
-REAL                 :: field_max(max_no_of_cells,2,n_fields+1)
-REAL                 :: center_of_mass_x(max_no_of_cells,2),center_of_mass_y(max_no_of_cells,2)
-INTEGER              :: cell_age1(max_no_of_cells,2), cell_age2(max_no_of_cells,2)
-INTEGER              :: first_point_x(max_no_of_cells,2),first_point_y(max_no_of_cells,2)
-INTEGER              :: xfirst(max_no_of_cells,2), xlast(max_no_of_cells,2)
-INTEGER              :: yfirst(max_no_of_cells,2), ylast(max_no_of_cells,2)
+REAL, ALLOCATABLE    :: totarea(:,:)
+REAL, ALLOCATABLE    :: field_mean(:,:,:)
+REAL, ALLOCATABLE    :: field_min(:,:,:)
+REAL, ALLOCATABLE    :: field_max(:,:,:)
+REAL, ALLOCATABLE    :: center_of_mass_x(:,:), center_of_mass_y(:,:)
+INTEGER, ALLOCATABLE :: cell_age1(:,:), cell_age2(:,:)
+INTEGER, ALLOCATABLE :: first_point_x(:,:), first_point_y(:,:)
+INTEGER, ALLOCATABLE :: xfirst(:,:), xlast(:,:)
+INTEGER, ALLOCATABLE :: yfirst(:,:), ylast(:,:)
 INTEGER              :: checkcounter
 
 ! variables for the overlay field
 INTEGER              :: xfirst_mixed,xlast_mixed,yfirst_mixed,ylast_mixed
 
 ! for link statistics
-INTEGER              :: largest_forward_link(max_no_of_cells)
-REAL                 :: largest_forward_link_size(max_no_of_cells)
-INTEGER              :: second_largest_forward_link(max_no_of_cells)
-REAL                 :: second_largest_forward_link_size(max_no_of_cells)
-INTEGER              :: largest_backward_link(max_no_of_cells)
-REAL                 :: largest_backward_link_size(max_no_of_cells)
-INTEGER              :: second_largest_backward_link(max_no_of_cells)
-REAL                 :: second_largest_backward_link_size(max_no_of_cells)
+INTEGER, ALLOCATABLE :: largest_forward_link(:)
+REAL, ALLOCATABLE    :: largest_forward_link_size(:)
+INTEGER, ALLOCATABLE :: second_largest_forward_link(:)
+REAL, ALLOCATABLE    :: second_largest_forward_link_size(:)
+INTEGER, ALLOCATABLE :: largest_backward_link(:)
+REAL, ALLOCATABLE    :: largest_backward_link_size(:)
+INTEGER, ALLOCATABLE :: second_largest_backward_link(:)
+REAL, ALLOCATABLE    :: second_largest_backward_link_size(:)
 
 ! diagnosed cell velocities
-REAL                 :: velocity_x(max_no_of_cells)
-REAL                 :: velocity_y(max_no_of_cells)
-REAL                 :: area_weight(max_no_of_cells)
+REAL, ALLOCATABLE    :: velocity_x(:)
+REAL, ALLOCATABLE    :: velocity_y(:)
+REAL, ALLOCATABLE    :: area_weight(:)
 
 ! dummy variables for velocity diagnosis
 REAL                 :: dx,dy
@@ -92,6 +89,35 @@ REAL                 :: coarse_dummy(nx_bins,ny_bins)
 REAL                 :: vx,vy
 
 
+CALL load_irt_parameters()
+
+max_cells_alloc = MAX(1024, (domainsize_x * domainsize_y + 1) / 2 + 1)
+ALLOCATE(readdata(domainsize_x, domainsize_y))
+ALLOCATE(input_field(domainsize_x, domainsize_y, n_fields+1))
+ALLOCATE(overlay_field(domainsize_x, domainsize_y))
+ALLOCATE(event_number(domainsize_x, domainsize_y, 3))
+ALLOCATE(occupied(domainsize_x, domainsize_y))
+ALLOCATE(totarea(max_cells_alloc, 2))
+ALLOCATE(field_mean(max_cells_alloc, 2, n_fields+1))
+ALLOCATE(field_min(max_cells_alloc, 2, n_fields+1))
+ALLOCATE(field_max(max_cells_alloc, 2, n_fields+1))
+ALLOCATE(center_of_mass_x(max_cells_alloc, 2), center_of_mass_y(max_cells_alloc, 2))
+ALLOCATE(cell_age1(max_cells_alloc, 2), cell_age2(max_cells_alloc, 2))
+ALLOCATE(first_point_x(max_cells_alloc, 2), first_point_y(max_cells_alloc, 2))
+ALLOCATE(xfirst(max_cells_alloc, 2), xlast(max_cells_alloc, 2))
+ALLOCATE(yfirst(max_cells_alloc, 2), ylast(max_cells_alloc, 2))
+ALLOCATE(largest_forward_link(max_cells_alloc))
+ALLOCATE(largest_forward_link_size(max_cells_alloc))
+ALLOCATE(second_largest_forward_link(max_cells_alloc))
+ALLOCATE(second_largest_forward_link_size(max_cells_alloc))
+ALLOCATE(largest_backward_link(max_cells_alloc))
+ALLOCATE(largest_backward_link_size(max_cells_alloc))
+ALLOCATE(second_largest_backward_link(max_cells_alloc))
+ALLOCATE(second_largest_backward_link_size(max_cells_alloc))
+ALLOCATE(velocity_x(max_cells_alloc))
+ALLOCATE(velocity_y(max_cells_alloc))
+ALLOCATE(area_weight(max_cells_alloc))
+
 INQUIRE(IOLENGTH=lrec) readdata
 DO i=1,n_fields+1
   WRITE(input_filename(i),"(A18,I2.2,A)") "irt_objects_input_",i-1,""
@@ -101,15 +127,15 @@ output_filename = "irt_objects_output.txt"
 mask_filename = "irt_objects_mask.dat"
 coarsevel_filename = "irt_advection_field.srv"
 
-CALL getarg(1,iteration_str)
+CALL get_command_argument(1, iteration_str)
 
 IF (iteration_str .EQ. "1") THEN
    iteration = 1
 ELSEIF (iteration_str .EQ. "2") THEN
    iteration = 2
 ELSE
-  WRITE (*,*) "ERROR: 1 for first iteration, 2 for subsequent iterations"
-  STOP
+  WRITE (ERROR_UNIT,*) "ERROR: 1 for first iteration, 2 for subsequent iterations"
+  ERROR STOP 1
 ENDIF
 
 ! Keep each list-directed object record on one physical line across compilers.
@@ -143,6 +169,8 @@ velocity_x = 0.
 velocity_y = 0.
 area_weight = 0.
 
+CALL open_nc_input('TC.nc', 'TC', ncid, varid)
+
 ! beginning of main loop
 DO previoustimestep=0,time_steps-1
 
@@ -152,11 +180,8 @@ previoustime=srv_header_input(4)
 
 input_field(:,:,:) = miss-1.
 DO fileid=1,n_fields+1
-  !CALL read_single_dat(input_filename(fileid),previoustimestep+1,input_field(:,:,fileid))
-
-  ! read netcdf file 
-  CALL read_single_nc('TC.nc','TC',previoustimestep+1,input_field(:,:,fileid))
-  
+  ! read netcdf file (opened once outside time loop)
+  CALL read_nc_step(ncid, varid, previoustimestep+1, input_field(:,:,fileid))
 ENDDO
 
 !!!ORIGINAL srv reader!!!
@@ -189,9 +214,9 @@ DO iy=1, domainsize_y
   DO ix=1, domainsize_x
     IF (input_field(ix,iy,1) .GE. threshold .AND. .NOT. occupied(ix,iy)) THEN
       counter_actual = counter_actual+1
-      IF (counter_actual .GT. max_no_of_cells) THEN
-        WRITE(*,*) "ERROR: number of cells >",max_no_of_cells
-        STOP
+      IF (counter_actual .GT. max_cells_alloc) THEN
+        WRITE(ERROR_UNIT,*) "ERROR: number of cells >", max_cells_alloc
+        ERROR STOP 1
       ENDIF
       !!  ii = ix
       !!  ij = iy
@@ -452,7 +477,9 @@ ENDDO
 200 CONTINUE
 
 ! close input/output files
+CALL close_nc_input(ncid)
 CLOSE(20)
+CLOSE(30)
 
 !DO fileid=1,n_fields+1
 !  CLOSE(fileid)
@@ -524,8 +551,8 @@ SUBROUTINE set_event_number_to_value(domainsize_x,domainsize_y,value,event_numbe
     y2 = y2 + domainsize_y
   endif
 
-  if(x2<x1) STOP "!!! ERROR !!!, func: set_event_number, x2 should be larger than or equal to x1"
-  if(y2<y1) STOP "!!! ERROR !!!, func: set_event_number, y2 should be larger than or equal to y1"
+  if(x2<x1) ERROR STOP 1
+  if(y2<y1) ERROR STOP 1
 
   DO iy=y1,y2
     DO ix=x1,x2
@@ -589,11 +616,12 @@ REAL, intent(out) :: COMx, COMy
 LOGICAL, intent(out) :: delete_cell
 INTEGER, intent(out) :: xfirst, xlast, yfirst, ylast
 
-INTEGER, parameter :: GRIDSIZE=domainsize_x*domainsize_x
-INTEGER            :: stackX(GRIDSIZE),stackY(GRIDSIZE), stack_num
-REAL               :: gridboxarea
-INTEGER            :: fileid
-REAL, PARAMETER    :: deg2rad = 3.141592654/180.
+INTEGER              :: gridsize
+INTEGER, ALLOCATABLE :: stackX(:), stackY(:)
+INTEGER              :: stack_num
+REAL                 :: gridboxarea
+INTEGER              :: fileid
+REAL, PARAMETER      :: deg2rad = 3.141592654/180.
 
 INTEGER, PARAMETER :: nmove=4
 INTEGER, PARAMETER :: moveX(nmove)=(/0,0,-1,1/)
@@ -602,8 +630,11 @@ INTEGER, PARAMETER :: moveY(nmove)=(/-1,1,0,0/)
 INTEGER             :: iox, ioy, imove, locx2, locy2, locx, locy
 
 IF(input_field(startX,startY,1) .lt. threshold .or. occupied(startX,startY)) then
-  stop ' !!SUBROUTINE refill_obj !! ERROR : label_field(startX,startY) .le. 0 or occupied'
+  ERROR STOP 1
 endif
+
+gridsize = domainsize_x * domainsize_y
+ALLOCATE(stackX(gridsize), stackY(gridsize))
 
 totarea = 0.
 field_mean(:) = 0.
@@ -631,7 +662,7 @@ do while( stack_num .GT. 0)
 
   ! start to calculate properties
 
-  ! create the size of a gridbox
+  ! create the size of a gridbox (preserves upstream 1-based ioy convention)
   IF (llonlatgrid) THEN
     ! area in km^2
     gridboxarea = lon_inc*lat_inc*unit_area*COS((lat_first+ioy*lat_inc)*deg2rad)
@@ -714,6 +745,7 @@ COMx   = MODULO(COMx/field_mean(1)  -1+real(domainsize_x),real(domainsize_x))+1.
 COMy   = MODULO(COMy/field_mean(1)  -1+real(domainsize_y),real(domainsize_y))+1.
 field_mean(:) = field_mean(:) / totarea
 
+DEALLOCATE(stackX, stackY)
 
 ENDSUBROUTINE four_connect
 
@@ -948,7 +980,7 @@ weight_y = weight_y-FLOOR(weight_y)
 !catch
 IF (nx<0 .OR. nx>nx_bins .OR. ny<0 .OR. ny>ny_bins) THEN
   WRITE (*,*) "ERROR in bilinear_interpolation: indices out of range."
-  STOP
+  ERROR STOP 1
 ENDIF
 
 IF (lperiodic_x) THEN ! periodic boundaries

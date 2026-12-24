@@ -6,75 +6,78 @@ from Section 2.3 of [Kuo et al. (2023)](https://doi.org/10.1029/2022EA002681).
 Tracking is adapted from [Iterative Rain Cell Tracking](https://github.com/christophermoseley/iterative_raincell_tracking).
 
 The portable workflow runs the same scientific functions locally or in Slurm jobs.
-Machine configuration, input layout and experiment settings are separate. Existing
-CESM hybrid-coordinate, global regular-grid, hourly data is the supported input
-contract. F1 and Taiwania 3 site templates require settings from your actual account
-and software environment; they are not prevalidated deployments.
+Machine configuration, input layout, experiment settings, and user overrides are
+kept separate. Both CESM hybrid-coordinate (`cesm_hybrid`) and pressure-level
+(`pressure_levels`) global regular-grid inputs are supported.
 
 ## Quick start
 
-Use the Conda environment `forge` for Python. See `envs/environment.yaml` for the
-package specification and the deployment guide for compiler/NetCDF compatibility.
-Your existing local compiler/module settings in `config.yaml` are retained by the
-local site profile.
+Install dependencies from [environment.yaml](envs/environment.yaml) (or install
+the package into an existing environment with `pip install -e .`). Machine-specific
+paths, compiler modules, and accounts belong in a gitignored `config.local.yaml`
+or `--user-config` file rather than tracked repository files.
 
 ```bash
-# Validate the actual environment and the configured input data.
+# Validate the actual environment (including Python->Fortran NetCDF roundtrip) and inputs.
 bash run.sh doctor
 bash run.sh inspect-input
 
 # Generate a job script without running the experiment.
 bash run.sh prepare
 
-# Execute locally in an independent run directory.
+# Execute locally.
 bash run.sh run
 
-# Configure a target machine and generate a Slurm script.
-bash run.sh prepare --site forerunner1
+# Configure an HPC target (site + experiment + user allocation/paths) and generate a Slurm script.
+bash run.sh prepare --site forerunner1 \
+  --experiment configs/experiments/taiesm_talim_f1.yaml \
+  --user-config /path/to/my-f1.yaml
 # Submit the job.sh path printed by the command.
 ```
 
-The launcher isolates `forge` from `PYTHONPATH` and `PYTHONHOME` inherited from HPC
-module stacks. This is required when a site module exposes packages compiled for a
-different Python version, as can happen with the F1 Spack stack.
+`run.sh` isolates Python from `PYTHONPATH` and `PYTHONHOME` inherited from HPC
+module stacks and auto-detects `conda`, `mamba`, `micromamba`, or `python3`. You
+can override the launcher explicitly with `TC_PYTHON`, `TC_ENV_MANAGER`,
+`TC_ENV_EXE`, `TC_ENV_NAME`, or `TC_ENV_PREFIX`.
 
-The F1 and Taiwania 3 profiles use NetCDF temporary storage initially. Zarr is an
-optional preprocessing format and requires `zarr` plus `numcodecs` in `forge`.
-
-The pipeline performs input validation, an isolated Fortran build, time-parallel
-detection, sequential object/track construction, then lifetime/SST filtering.
-Each run records its resolved configuration, input manifest, source fingerprint,
-logs and output checksums. Resume with `bash run.sh execute --run /path/to/run`.
-A Slurm run must be resumed inside its allocation or by resubmitting its generated
-job script.
+The pipeline performs input validation, an isolated Fortran build (cached per
+toolchain and shared across grids/time lengths via runtime `irt_parameters.nml`),
+time-parallel detection, sequential object/track construction, then lifetime/SST
+filtering. Intermediate `preproc` and `tracking` directories are cleaned up
+automatically after successful completion.
 
 Detection neighbourhoods are radial rather than rectangular latitude/longitude
 boxes. The historical 3°, 5° and 7° full widths use one approximate tropical
 conversion of 110 km per degree for both coordinates, giving great-circle
 diameters of about 330, 550 and 770 km at a representative latitude of 15°.
 
-Results are under
-`output_path/<case>/[<initialization>/]<run_id>/results/<case>/`:
+Results are written directly under
+`output_path/<case>/[<initialization>/][<run_id>/]`:
 
 - `<case>.TC.nc`: intermediate detection features and candidate mask.
 - `irt_objects_*`, `irt_tracks_*`, `irt_tracklinks_output.txt`: IRT objects and tracks.
+- `irt_parameters.nml`: runtime Fortran namelist used for tracking.
 - `TC.nc`: final lifetime-filtered TC IDs.
-- `TC.txt`: total TC count and mean lifetime (legacy hourly timestep convention).
+- `TC.txt`: total TC count and mean lifetime.
+- `work/`: frozen configuration, input manifest/report, run metadata, and stage receipts.
+- `logs/`: per-stage logs (`build`, `detect`, `track`, `lifetime`).
 
-[Deployment, input configuration, Slurm arrays and resume behavior](docs/PORTABILITY.md)
-includes configuration precedence, examples and migration from the former generated
-`submit.sh` interface. `run.sh` no longer overwrites scripts in the source directory.
+Resume a prepared run with `bash run.sh execute --run /path/to/run`. Use
+`--unique` or `--run-id <name>` to keep multiple runs for the same case side by side.
+
+See [docs/PORTABILITY.md](docs/PORTABILITY.md) for configuration precedence,
+HPC deployment, Slurm arrays, `$SLURM_TMPDIR`, `pressure_levels` datasets, and
+resume behavior.
 
 ## Validation
 
 ```bash
-conda run -n forge python -m pytest -q tests
+python -m pytest -q tests
 ```
 
-Tests cover input layout/variable mapping, scientific-contract rejection, immutable
-runs, CPU allocation, and Slurm script generation. Target-machine scientific
-regression remains required before production use; consult the validation report in
-`docs/VALIDATION.md` for checks actually performed in this workspace.
+Set `TC_FORTRAN_TEST_CONFIG=/path/to/local-compiler.yaml` to also run the
+real-compiler Fortran integration tests. Consult [docs/VALIDATION.md](docs/VALIDATION.md)
+for historical regression evidence.
 
 ## References
 
@@ -88,7 +91,3 @@ regression remains required before production use; consult the validation report
 - Oouchi, K., et al. (2006), Tropical Cyclone Climatology in a Global-Warming Climate
   as Simulated in a 20 km-Mesh Global Atmospheric Model. *JMSJ*, 84, 259–276,
   [doi:10.2151/jmsj.84.259](https://doi.org/10.2151/jmsj.84.259).
-
-The regression also corrected an uninitialized Fortran variable used for longitude
-wrapping. Its precise velocity-output impact and the preserved end-of-series
-lifetime behavior are documented in [the validation report](docs/VALIDATION.md).

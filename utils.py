@@ -306,7 +306,31 @@ def rolling_stat(arr: xr.DataArray,
     )
     return out.transpose(*arr.dims).assign_coords(lat=arr.lat, lon=arr.lon)
 
-def latpad(arr, dlat, pad_deg: float = 3.0):
+def _polar_mirror_pad(arr, dlat, pad_deg: float = 3.0, pad_rows: int = None, sign: float = 1.0):
+    """Mirror polar rows across the poles, supporting NumPy and Dask arrays."""
+    dlat = abs(float(dlat))
+    deg_rows = int(pad_rows) if pad_rows is not None else int(np.ceil(pad_deg / dlat))
+    if deg_rows <= 0:
+        return arr
+    shift = len(arr.lon) // 2
+    lat_vals = np.asarray(arr.lat.values, dtype=np.float64)
+    has_south_pole = abs(lat_vals[0] + 90.0) <= 0.25 * dlat
+    has_north_pole = abs(lat_vals[-1] - 90.0) <= 0.25 * dlat
+    south_indices = list(range(deg_rows, 0, -1)) if has_south_pole else list(range(deg_rows - 1, -1, -1))
+    north_indices = list(range(-2, -deg_rows - 2, -1)) if has_north_pole else list(range(-1, -deg_rows - 1, -1))
+    Spad = arr.isel(lat=south_indices).roll(lon=shift, roll_coords=False)
+    Npad = arr.isel(lat=north_indices).roll(lon=shift, roll_coords=False)
+    if sign != 1.0:
+        Spad = sign * Spad
+        Npad = sign * Npad
+    south_lats = lat_vals[0] - dlat * np.arange(deg_rows, 0, -1, dtype=np.float64)
+    north_lats = lat_vals[-1] + dlat * np.arange(1, deg_rows + 1, dtype=np.float64)
+    Spad = Spad.assign_coords(lat=south_lats)
+    Npad = Npad.assign_coords(lat=north_lats)
+    return xr.concat([Spad, arr, Npad], dim='lat')
+
+
+def latpad(arr, dlat, pad_deg: float = 3.0, pad_rows: int = None):
     """Add polar mirror padding for scalar fields.
 
     Parameters
@@ -314,17 +338,12 @@ def latpad(arr, dlat, pad_deg: float = 3.0):
     arr : xr.DataArray with dims (..., lat, lon) where leading dim often 'time'
     dlat : latitude increment (deg)
     pad_deg : degrees of latitude to mirror (default 3)
+    pad_rows : optional explicit number of latitude rows to pad on each side
     """
-    deg_rows = int(np.round(pad_deg / dlat))
-    arrpad = arr.pad(lat=(deg_rows, deg_rows))
-    shift = int(len(arr.lon) / 2)
-    Spad = arr.isel(lat=list(range(deg_rows, 0, -1))).roll(lon=shift)
-    Npad = arr.isel(lat=list(range(-2, -deg_rows-2, -1))).roll(lon=shift)
-    arrpad.data[:, :deg_rows, :] = Spad
-    arrpad.data[:, -deg_rows:, :] = Npad
-    return arrpad
+    return _polar_mirror_pad(arr, dlat, pad_deg=pad_deg, pad_rows=pad_rows, sign=1.0)
 
-def uvlatpad(arr, dlat, pad_deg: float = 3.0):
+
+def uvlatpad(arr, dlat, pad_deg: float = 3.0, pad_rows: int = None):
     """Add polar mirror padding for vector wind components (sign inversion at poles).
 
     Parameters
@@ -332,15 +351,9 @@ def uvlatpad(arr, dlat, pad_deg: float = 3.0):
     arr : xr.DataArray (u or v) with dims (..., lat, lon)
     dlat : latitude increment (deg)
     pad_deg : degrees of latitude to mirror (default 3)
+    pad_rows : optional explicit number of latitude rows to pad on each side
     """
-    deg_rows = int(np.round(pad_deg / dlat))
-    arrpad = arr.pad(lat=(deg_rows, deg_rows))
-    shift = int(len(arr.lon) / 2)
-    Spad = arr.isel(lat=list(range(deg_rows, 0, -1))).roll(lon=shift)
-    Npad = arr.isel(lat=list(range(-2, -deg_rows-2, -1))).roll(lon=shift)
-    arrpad.data[:, :deg_rows, :] = -Spad
-    arrpad.data[:, -deg_rows:, :] = -Npad
-    return arrpad
+    return _polar_mirror_pad(arr, dlat, pad_deg=pad_deg, pad_rows=pad_rows, sign=-1.0)
 
 def first_nonzero(arr, axis, invalid_val=-999):  # numpy form
     mask = arr != 0

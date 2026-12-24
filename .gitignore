@@ -13,3 +13,7 @@ tracking/tracking_data_*/
 *.swp
 .*
 submit*.sh
+config.local.yaml
+*.egg-info/
+build/
+dist/

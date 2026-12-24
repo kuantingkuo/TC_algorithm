@@ -88,3 +88,34 @@ def test_dask_and_numpy_rolling_statistics_match():
             chunked, 1.0, 1.0, diameter_deg=7.0, stat=stat
         ).compute()
         xr.testing.assert_allclose(actual, expected)
+
+
+def test_polar_padding_covers_footprint_and_supports_dask_and_cell_centered():
+    import dask.array as da
+    from utils import latpad, uvlatpad
+
+    for dlat in (1.1, 2.5):
+        lat_half = great_circle_footprint(dlat, dlat, 7.0).shape[0] // 2
+        lats = np.linspace(-90.0, 90.0, int(round(180.0 / dlat)) + 1)
+        arr = xr.DataArray(
+            np.ones((1, len(lats), 8), dtype=np.float32),
+            dims=('time', 'lat', 'lon'),
+            coords={'time': [0], 'lat': lats, 'lon': np.arange(0, 360, 45.0)},
+        )
+        padded = latpad(arr, dlat, pad_deg=3.5)
+        added_each_side = (padded.sizes['lat'] - arr.sizes['lat']) // 2
+        assert added_each_side >= lat_half
+        assert np.all(np.diff(padded.lat.values) > 0)
+
+    # Cell-centered grid (-89.5 .. +89.5) and Dask-backed array
+    lats_cc = np.arange(-89.5, 90.0, 1.0)
+    data = da.from_array(np.ones((1, len(lats_cc), 8), dtype=np.float32), chunks=(1, 45, 8))
+    arr_cc = xr.DataArray(
+        data,
+        dims=('time', 'lat', 'lon'),
+        coords={'time': [0], 'lat': lats_cc, 'lon': np.arange(0, 360, 45.0)},
+    )
+    padded_u = uvlatpad(arr_cc, 1.0, pad_deg=3.5).compute()
+    assert padded_u.sizes['lat'] == len(lats_cc) + 8
+    assert np.all(padded_u.values[:, :4, :] == -1.0)
+    assert np.all(padded_u.values[:, -4:, :] == -1.0)

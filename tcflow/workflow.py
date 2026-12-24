@@ -1,18 +1,22 @@
 """Frozen runs, Slurm submission, stage receipts and safe retries."""
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import importlib.metadata
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import uuid
-from .config import ROOT, safe_name, write, load
+from .config import ROOT, safe_name, write, load, has_unexpanded_envvar, resolve_runtime_dir
 from .inputs import file_manifest, validate
-from .build import module_setup
+from .build import FORTRAN_SOURCES, module_setup
+from .locking import LockBusyError, portable_lock
+
+CORE_PYTHON_FILES = ('tc_algorithm.py', 'tc_detection.py', 'TC_lifetime.py', 'utils.py')
 
 
 def digest(path):
@@ -24,8 +28,11 @@ def digest(path):
 
 
 def source_signature():
-    files = sorted(list(ROOT.glob('*.py')) + list((ROOT / 'tcflow').glob('*.py')) +
-                   list((ROOT / 'tracking' / 'tracking2').glob('*.f90')))
+    files = sorted(
+        [ROOT / name for name in CORE_PYTHON_FILES]
+        + list((ROOT / 'tcflow').glob('*.py'))
+        + [ROOT / 'tracking' / 'tracking2' / name for name in FORTRAN_SOURCES]
+    )
     return {str(p.relative_to(ROOT)): digest(p) for p in files}
 
 
@@ -46,6 +53,12 @@ def package_versions():
     return versions
 
 
+def _python_version_short(version_str=None):
+    if version_str is None:
+        return platform.python_version()
+    return str(version_str).split()[0]
+
+
 def prepare(cfg, case, run_id=None, initialization=None, unique=False):
     from copy import deepcopy
     cfg = deepcopy(cfg)
@@ -64,7 +77,8 @@ def prepare(cfg, case, run_id=None, initialization=None, unique=False):
         )
         run_dir = run_dir / run_id
     elif run_id:
-        run_dir = run_dir / safe_name(run_id)
+        run_id = safe_name(run_id)
+        run_dir = run_dir / run_id
     manifest = file_manifest(cfg, case)
     # Freeze absolute discovery patterns as well as their resolved file list.
     for kind in ('atmosphere', 'sst'):
@@ -76,22 +90,36 @@ def prepare(cfg, case, run_id=None, initialization=None, unique=False):
     # Results go directly into run_dir (no nested results/ subdirectory).
     cfg['output_path'] = str(run_dir)
     work = run_dir / 'work'
-    scratch = Path(cfg['runtime'].get('scratch_root') or work)
-    if cfg['runtime'].get('scratch_root'):
-        effective_id = run_id or case
-        scratch = scratch / ('tc-' + case + '-' + effective_id)
-    cfg['_work_dir'] = str(scratch)
-    cfg['runtime']['preproc_tmp_dir'] = str(scratch / 'preproc')
+    raw_scratch_root = cfg['runtime'].get('scratch_root')
+    if raw_scratch_root:
+        scratch_leaf = '-'.join(p for p in ('tc', case, initialization, run_id) if p)
+        if has_unexpanded_envvar(raw_scratch_root):
+            scratch_str = os.path.join(str(raw_scratch_root), scratch_leaf)
+        else:
+            scratch_str = str(Path(raw_scratch_root) / scratch_leaf)
+    else:
+        scratch_str = str(work)
+    cfg['_work_dir'] = scratch_str
+    cfg['runtime']['preproc_tmp_dir'] = os.path.join(scratch_str, 'preproc')
     (run_dir / 'logs').mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
+    # Clear stale stage receipts and local preproc artifacts when re-preparing
+    # into an existing run directory so changed settings never reuse old outputs.
+    for stale_receipt in work.glob('*.done.json'):
+        stale_receipt.unlink(missing_ok=True)
+    stale_preproc = work / 'preproc'
+    if stale_preproc.is_dir():
+        shutil.rmtree(stale_preproc)
     write(work / 'resolved_config.yaml', cfg)
     save_json(work / 'input_manifest.json', manifest)
     save_json(work / 'input_report.json', report)
     versions = package_versions()
     save_json(work / 'run_metadata.json', {
         'config_sha256': digest(work / 'resolved_config.yaml'),
-        'sources': source_signature(), 'prepared_python': sys.executable,
-        'prepared_packages': versions, 'prepared_python_version': sys.version,
+        'sources': source_signature(),
+        'prepared_python': sys.executable,
+        'prepared_packages': versions,
+        'prepared_python_version': _python_version_short(),
         'created_utc': datetime.now(timezone.utc).isoformat(),
     })
     return run_dir
@@ -99,37 +127,72 @@ def prepare(cfg, case, run_id=None, initialization=None, unique=False):
 
 def python_command(runtime):
     manager = runtime.get('env_manager', 'conda')
-    if manager == 'conda':
-        return [runtime.get('env_executable', 'conda'), 'run', '--no-capture-output',
-                '-n', runtime['env_name'], 'python']
+    env_prefix = runtime.get('env_prefix')
+    env_name = runtime.get('env_name')
+    if manager in ('conda', 'mamba'):
+        exe = runtime.get('env_executable') or manager
+        selector = ['-p', env_prefix] if env_prefix else ['-n', env_name]
+        return [exe, 'run', '--no-capture-output', *selector, 'python']
     if manager == 'micromamba':
-        return [runtime.get('env_executable', 'micromamba'), 'run', '-n', runtime['env_name'], 'python']
+        exe = runtime.get('env_executable') or 'micromamba'
+        selector = ['-p', env_prefix] if env_prefix else ['-n', env_name]
+        return [exe, 'run', *selector, 'python']
     if manager == 'none' and runtime.get('python_executable'):
         return [runtime['python_executable']]
-    raise ValueError('Set env_manager=conda/micromamba with env_name, or none with python_executable')
+    raise ValueError(
+        'Set env_manager=conda/mamba/micromamba with env_name or env_prefix, '
+        'or env_manager=none with python_executable'
+    )
+
+
+def _slurm_required_missing(scheduler):
+    missing = []
+    if scheduler.get('require_account', True) and not scheduler.get('account'):
+        missing.append('account')
+    if scheduler.get('require_partition', True) and not scheduler.get('partition'):
+        missing.append('partition')
+    return missing
 
 
 def generate_job(cfg, runs):
     scheduler = cfg['scheduler']
     if scheduler['backend'] == 'slurm':
-        for key in ('account', 'partition'):
-            if not scheduler.get(key):
-                raise ValueError(f'Set scheduler.{key} for Slurm; no example values are assumed')
+        missing = _slurm_required_missing(scheduler)
+        if missing:
+            raise ValueError(f'Set scheduler.{missing[0]} for Slurm; no example values are assumed')
     root = Path(cfg['output_path']) / 'submissions' / uuid.uuid4().hex
     root.mkdir(parents=True)
     save_json(root / 'runs.json', [str(r) for r in runs])
     lines = ['#!/bin/bash']
+
     def directive(key, value):
         value = str(value)
         if any(c.isspace() for c in value) or any(c in value for c in '\r\n'):
             raise ValueError(f'Slurm {key} cannot contain whitespace')
         lines.append(f'#SBATCH --{key}={value}')
+
     if scheduler['backend'] == 'slurm':
-        for key, value in [('job-name', scheduler.get('job_name', 'TC.pipeline')),
-                           ('nodes', 1), ('ntasks', 1), ('cpus-per-task', cfg['runtime']['cpus']),
-                           ('account', scheduler['account']), ('partition', scheduler['partition']),
-                           ('time', scheduler['time']), ('mem', scheduler['memory']),
-                           ('output', root / '%A_%a.out'), ('error', root / '%A_%a.err')]:
+        directives = [
+            ('job-name', scheduler.get('job_name', 'TC.pipeline')),
+            ('nodes', 1),
+            ('ntasks', 1),
+            ('cpus-per-task', cfg['runtime']['cpus']),
+        ]
+        account = scheduler.get('account')
+        if account and account != 'auto':
+            directives.append(('account', account))
+        partition = scheduler.get('partition')
+        if partition and partition != 'auto':
+            directives.append(('partition', partition))
+        if scheduler.get('time'):
+            directives.append(('time', scheduler['time']))
+        if scheduler.get('memory'):
+            directives.append(('mem', scheduler['memory']))
+        directives.extend([
+            ('output', root / '%A_%a.out'),
+            ('error', root / '%A_%a.err'),
+        ])
+        for key, value in directives:
             directive(key, value)
         if scheduler.get('qos'):
             directive('qos', scheduler['qos'])
@@ -138,6 +201,11 @@ def generate_job(cfg, runs):
             if limit < 1:
                 raise ValueError('scheduler.array_limit must be positive')
             directive('array', f'0-{len(runs)-1}%{limit}')
+        for extra in scheduler.get('extra_sbatch', []):
+            item = extra.strip()
+            if not item:
+                continue
+            lines.append(item if item.startswith('#SBATCH') else f'#SBATCH {item}')
     lines += ['set -euo pipefail', 'cd ' + shlex.quote(str(ROOT))]
     runtime = cfg['runtime']
     if runtime.get('python_modules'):
@@ -145,8 +213,13 @@ def generate_job(cfg, runs):
     # A compiler or application module may expose packages built for another
     # Python ABI. Apply this after module loading so the selected environment
     # sees only the repository plus its own site-packages.
-    lines += ['unset PYTHONHOME', 'export PYTHONNOUSERSITE=1',
-              'export PYTHONPATH=' + shlex.quote(str(ROOT))]
+    lines += [
+        'unset PYTHONHOME',
+        'export PYTHONNOUSERSITE=1',
+        'export PYTHONPATH=' + shlex.quote(str(ROOT)),
+    ]
+    if not runtime.get('hdf5_file_locking', False):
+        lines.append('export HDF5_USE_FILE_LOCKING=FALSE')
     cmd = shlex.join(python_command(runtime) + ['-m', 'tcflow', 'execute', '--batch', str(root / 'runs.json')])
     if scheduler['backend'] == 'slurm':
         lines.append('exec ' + cmd + ' --index "${SLURM_ARRAY_TASK_ID:-0}"')
@@ -167,7 +240,8 @@ def execute(run_dir):
     metadata = json.loads((work / 'run_metadata.json').read_text())
     if metadata['config_sha256'] != digest(cfg_path) or metadata['sources'] != source_signature():
         raise RuntimeError('Configuration or source changed since preparation; prepare a new run')
-    if metadata['prepared_packages'] != package_versions() or metadata['prepared_python_version'] != sys.version:
+    if (metadata['prepared_packages'] != package_versions()
+            or _python_version_short(metadata['prepared_python_version']) != _python_version_short()):
         raise RuntimeError('Python environment changed since preparation; prepare using the deployment environment')
     if file_manifest(cfg, cfg['case']) != cfg['_input_manifest']:
         raise RuntimeError('Input size/mtime changed since preparation; prepare a new run')
@@ -175,71 +249,94 @@ def execute(run_dir):
     if os.environ.get('SLURM_JOB_ID'):
         allocated = os.environ.get('SLURM_CPUS_PER_TASK')
         if not allocated:
-            raise RuntimeError('SLURM_CPUS_PER_TASK is missing; request --cpus-per-task')
-        if cpus > int(allocated):
+            if cfg['scheduler']['backend'] == 'slurm':
+                raise RuntimeError('SLURM_CPUS_PER_TASK is missing; request --cpus-per-task')
+            allocated = os.environ.get('SLURM_CPUS_ON_NODE') or os.environ.get('SLURM_NTASKS')
+        if allocated and cpus > int(allocated):
             raise RuntimeError(f'Requested {cpus} workers exceeds Slurm allocation {allocated}')
     elif cfg['scheduler']['backend'] == 'slurm':
         raise RuntimeError('This run requires a Slurm allocation; submit its generated job.sh')
-    with (work / 'run.lock').open('w') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError(f'Run is already executing: {run_dir}') from None
-        metadata.update(executed_python=sys.executable, slurm_job_id=os.environ.get('SLURM_JOB_ID'))
-        save_json(work / 'run_metadata.json', metadata)
-        # Results live directly inside run_dir (no nested results/ subdirectory).
-        out = Path(cfg['output_path'])
-        expected = {
-            'build': ['.irt_build_dir', '.irt_grid_signature'],
-            'detect': [cfg['case'] + '.TC.nc'],
-            'track': ['irt_objects_mask.dat', 'irt_objects_output.txt', 'irt_tracks_mask.dat',
-                      'irt_tracks_output.txt', 'irt_tracklinks_output.txt'],
-            'lifetime': ['TC.nc', 'TC.txt', 'irt_tracks_mask.ctl'],
-        }
-        redo = False
-        for stage, names in expected.items():
-            if metadata['sources'] != source_signature() or metadata['config_sha256'] != digest(cfg_path):
-                raise RuntimeError('Source or configuration changed during execution; prepare a new run')
-            receipt = work / (stage + '.done.json')
-            valid = False
-            if receipt.exists() and not redo:
-                recorded = json.loads(receipt.read_text())
-                valid = all((out / n).is_file() and digest(out / n) == recorded.get(n) for n in names)
-                if valid and stage == 'build':
-                    from .build import ready
-                    valid = ready((out / '.irt_build_dir').read_text().strip())
-            if valid:
-                print(f'[{stage}] verified completed output; skipping', flush=True)
-                continue
-            redo = True
-            # Invalidate downstream receipts before rerunning an earlier stage.
-            for downstream in list(expected)[list(expected).index(stage):]:
-                (work / (downstream + '.done.json')).unlink(missing_ok=True)
-            env = os.environ.copy()
-            env.update(TC_CONFIG=str(cfg_path), TC_CPUS=str(cpus),
-                       OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
-                       NUMBA_NUM_THREADS=str(cpus if stage == 'lifetime' else 1))
-            env.pop('PYTHONHOME', None)
-            env['PYTHONNOUSERSITE'] = '1'
-            env['PYTHONPATH'] = str(ROOT)
-            print(f'[{stage}] running; log: {run_dir / "logs" / (stage + ".log")}', flush=True)
-            with (run_dir / 'logs' / (stage + '.log')).open('a') as log:
-                result = subprocess.run([sys.executable, '-m', 'tcflow.stages', stage, '--config', str(cfg_path)],
-                                        cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode:
-                raise RuntimeError(f'{stage} failed (exit {result.returncode}); see {log.name}')
-            if file_manifest(cfg, cfg['case']) != cfg['_input_manifest']:
-                raise RuntimeError('Input changed during execution; prepare a new run')
-            save_json(receipt, {n: digest(out / n) for n in names})
-        # Clean up intermediate working directories; results are already
-        # copied to run_dir and these are no longer needed.
-        import shutil
-        scratch = Path(cfg.get('_work_dir') or work)
-        preproc_dir = Path(cfg['runtime'].get('preproc_tmp_dir') or (scratch / 'preproc'))
-        cleanup_dirs = [preproc_dir, scratch / 'tracking']
-        cleanup_dirs.extend(sorted(scratch.glob('tracking.failed-*')))
-        for d in cleanup_dirs:
-            if d.is_dir():
-                shutil.rmtree(d)
-                print(f'Cleaned up: {d}', flush=True)
-        print(f'Completed: {out}', flush=True)
+    # Resolve any compute-node scratch templates (e.g. $SLURM_TMPDIR) before running stages.
+    resolved_work_dir = Path(resolve_runtime_dir(cfg.get('_work_dir') or str(work), label='_work_dir'))
+    resolved_preproc_dir = Path(resolve_runtime_dir(
+        cfg['runtime'].get('preproc_tmp_dir') or str(resolved_work_dir / 'preproc'),
+        label='runtime.preproc_tmp_dir',
+    ))
+    try:
+        lock_ctx = portable_lock(work / 'run.lock', blocking=False)
+    except LockBusyError:
+        raise RuntimeError(f'Run is already executing: {run_dir}') from None
+    try:
+        with lock_ctx:
+            metadata.update(executed_python=sys.executable, slurm_job_id=os.environ.get('SLURM_JOB_ID'))
+            save_json(work / 'run_metadata.json', metadata)
+            out = Path(cfg['output_path'])
+            expected = {
+                'build': ['.irt_build_dir', '.irt_grid_signature', 'irt_parameters.nml'],
+                'detect': [cfg['case'] + '.TC.nc'],
+                'track': [
+                    'irt_objects_mask.dat',
+                    'irt_objects_output.txt',
+                    'irt_tracks_mask.dat',
+                    'irt_tracks_output.txt',
+                    'irt_tracklinks_output.txt',
+                ],
+                'lifetime': ['TC.nc', 'TC.txt', 'irt_tracks_mask.ctl'],
+            }
+            redo = False
+            for stage, names in expected.items():
+                if metadata['sources'] != source_signature() or metadata['config_sha256'] != digest(cfg_path):
+                    raise RuntimeError('Source or configuration changed during execution; prepare a new run')
+                receipt = work / (stage + '.done.json')
+                valid = False
+                if receipt.exists() and not redo:
+                    recorded = json.loads(receipt.read_text())
+                    valid = all((out / n).is_file() and digest(out / n) == recorded.get(n) for n in names)
+                    if valid and stage == 'build':
+                        from .build import ready
+                        valid = ready((out / '.irt_build_dir').read_text().strip())
+                if valid:
+                    print(f'[{stage}] verified completed output; skipping', flush=True)
+                    continue
+                redo = True
+                # Invalidate downstream receipts before rerunning an earlier stage.
+                for downstream in list(expected)[list(expected).index(stage):]:
+                    (work / (downstream + '.done.json')).unlink(missing_ok=True)
+                env = os.environ.copy()
+                env.update(
+                    TC_CONFIG=str(cfg_path),
+                    TC_CPUS=str(cpus),
+                    OMP_NUM_THREADS='1',
+                    OPENBLAS_NUM_THREADS='1',
+                    MKL_NUM_THREADS='1',
+                    NUMBA_NUM_THREADS=str(cpus if stage == 'lifetime' else 1),
+                )
+                if not cfg['runtime'].get('hdf5_file_locking', False):
+                    env.setdefault('HDF5_USE_FILE_LOCKING', 'FALSE')
+                env.pop('PYTHONHOME', None)
+                env['PYTHONNOUSERSITE'] = '1'
+                env['PYTHONPATH'] = str(ROOT)
+                print(f'[{stage}] running; log: {run_dir / "logs" / (stage + ".log")}', flush=True)
+                with (run_dir / 'logs' / (stage + '.log')).open('a') as log:
+                    result = subprocess.run(
+                        [sys.executable, '-m', 'tcflow.stages', stage, '--config', str(cfg_path)],
+                        cwd=ROOT,
+                        env=env,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                    )
+                if result.returncode:
+                    raise RuntimeError(f'{stage} failed (exit {result.returncode}); see {log.name}')
+                if file_manifest(cfg, cfg['case']) != cfg['_input_manifest']:
+                    raise RuntimeError('Input changed during execution; prepare a new run')
+                save_json(receipt, {n: digest(out / n) for n in names})
+            # Clean up intermediate working directories; results are already in run_dir.
+            cleanup_dirs = [resolved_preproc_dir, resolved_work_dir / 'tracking']
+            cleanup_dirs.extend(sorted(resolved_work_dir.glob('tracking.failed-*')))
+            for d in cleanup_dirs:
+                if d.is_dir():
+                    shutil.rmtree(d)
+                    print(f'Cleaned up: {d}', flush=True)
+            print(f'Completed: {out}', flush=True)
+    except LockBusyError:
+        raise RuntimeError(f'Run is already executing: {run_dir}') from None

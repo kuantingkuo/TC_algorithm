@@ -1,7 +1,4 @@
-# Keep compiler/modules from config.yaml or --user-config for your local machine.
-# A GNU installation needs a matching GNU-built NetCDF Fortran library.
-runtime:
-  env_manager: conda
-  env_name: forge
+# Local execution backend; inherits Python environment and compiler settings
+# from config.local.yaml or --user-config.
 scheduler:
   backend: local

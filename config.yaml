@@ -1,27 +1,12 @@
-cases:
-  - Talim0903_gen_CAM6
-case_path: /data3/SPCAM/
-output_path: /data/W.eddie/track_output/
+# Machine-neutral project defaults.
+# Put machine paths, compiler modules, scheduler accounts, and personal overrides
+# in config.local.yaml (gitignored) or pass --site / --experiment / --user-config.
 file_pattern: cam.h1.*.nc
-invert_vorticity_SH: True
+invert_vorticity_SH: true
+dataset:
+  adapter: cesm_hybrid
+  rename: {}
 runtime:
-  env_manager: micromamba
-  env_name: base
-  cpus: 10
-  preproc_format: zarr
-  account:
-  partition:
-  module_use:
-  load_modules:
-    - Intel-oneAPI-2022.1
-    - szip/2.1.1
-    - hdf5/1.12.0
-    - netcdf/4.7.4
-    - mpi/2021.5.0
-    - pnetcdf/1.12.2
-  compiler: ifort
-  compiler_flags: >-
-    -no-wrap-margin -mcmodel=large -check bounds -debug all -traceback -g -shared-intel
-    -free -heap-arrays 10
-    -I/opt/libs-intel-oneapi/netcdf-4.7.4/include
-    -L/opt/libs-intel-oneapi/netcdf-4.7.4/lib -lnetcdff
+  preproc_format: netcdf
+  detection_workers: auto
+  detection_parallel_point_budget: 25000000

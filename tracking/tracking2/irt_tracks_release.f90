@@ -4,37 +4,40 @@
 
 PROGRAM irt_tracks
 
-USE irt_parameters, ONLY: max_no_of_tracks, max_length_of_track, &
-                          termination_sensitivity, n_fields
+USE, INTRINSIC :: ISO_FORTRAN_ENV, ONLY: ERROR_UNIT
+USE irt_parameters, ONLY: time_steps, termination_sensitivity, n_fields, load_irt_parameters
 
 IMPLICIT NONE
 
-! cell data storage
-INTEGER              :: cell_timestep(max_length_of_track,max_no_of_tracks)
-INTEGER              :: cell_id(max_length_of_track,max_no_of_tracks)   ! cell_id begins with 1 at every time step
-INTEGER              :: cell_number(max_length_of_track,max_no_of_tracks)
-INTEGER              :: cell_age1(max_length_of_track,max_no_of_tracks)
-INTEGER              :: cell_age2(max_length_of_track,max_no_of_tracks)
-REAL                 :: totarea(max_length_of_track,max_no_of_tracks)
-REAL                 :: field_mean(max_length_of_track,max_no_of_tracks,n_fields+1)
-REAL                 :: field_min(max_length_of_track,max_no_of_tracks,n_fields+1)
-REAL                 :: field_max(max_length_of_track,max_no_of_tracks,n_fields+1)
-INTEGER              :: xfirst(max_length_of_track,max_no_of_tracks)
-INTEGER              :: xlast(max_length_of_track,max_no_of_tracks)
-INTEGER              :: yfirst(max_length_of_track,max_no_of_tracks)
-INTEGER              :: ylast(max_length_of_track,max_no_of_tracks)
-INTEGER              :: lfl(max_length_of_track,max_no_of_tracks) ! largest forward link
-INTEGER              :: slfl(max_length_of_track,max_no_of_tracks) ! second largest forward link
-INTEGER              :: lbl(max_length_of_track,max_no_of_tracks) ! largest backward link
-INTEGER              :: slbl(max_length_of_track,max_no_of_tracks) ! second largest backward link
-REAL                 :: center_of_mass_x(max_length_of_track,max_no_of_tracks)
-REAL                 :: center_of_mass_y(max_length_of_track,max_no_of_tracks)
-REAL                 :: velocity_x(max_length_of_track,max_no_of_tracks)
-REAL                 :: velocity_y(max_length_of_track,max_no_of_tracks)
-INTEGER              :: actual_cell_number(max_no_of_tracks)
-INTEGER              :: next_cell_number(max_no_of_tracks)
-INTEGER              :: track_length(max_no_of_tracks)
-INTEGER              :: status_beginning(max_no_of_tracks),status_end(max_no_of_tracks)
+INTEGER              :: max_tracks_alloc, max_len_alloc
+INTEGER              :: max_cells_per_step, cur_step_cells, prev_scan_ts, ios
+
+! cell data storage (dynamically allocated to avoid ~25 GB static BSS)
+INTEGER, ALLOCATABLE :: cell_timestep(:,:)
+INTEGER, ALLOCATABLE :: cell_id(:,:)
+INTEGER, ALLOCATABLE :: cell_number(:,:)
+INTEGER, ALLOCATABLE :: cell_age1(:,:)
+INTEGER, ALLOCATABLE :: cell_age2(:,:)
+REAL, ALLOCATABLE    :: totarea(:,:)
+REAL, ALLOCATABLE    :: field_mean(:,:,:)
+REAL, ALLOCATABLE    :: field_min(:,:,:)
+REAL, ALLOCATABLE    :: field_max(:,:,:)
+INTEGER, ALLOCATABLE :: xfirst(:,:)
+INTEGER, ALLOCATABLE :: xlast(:,:)
+INTEGER, ALLOCATABLE :: yfirst(:,:)
+INTEGER, ALLOCATABLE :: ylast(:,:)
+INTEGER, ALLOCATABLE :: lfl(:,:)
+INTEGER, ALLOCATABLE :: slfl(:,:)
+INTEGER, ALLOCATABLE :: lbl(:,:)
+INTEGER, ALLOCATABLE :: slbl(:,:)
+REAL, ALLOCATABLE    :: center_of_mass_x(:,:)
+REAL, ALLOCATABLE    :: center_of_mass_y(:,:)
+REAL, ALLOCATABLE    :: velocity_x(:,:)
+REAL, ALLOCATABLE    :: velocity_y(:,:)
+INTEGER, ALLOCATABLE :: actual_cell_number(:)
+INTEGER, ALLOCATABLE :: next_cell_number(:)
+INTEGER, ALLOCATABLE :: track_length(:)
+INTEGER, ALLOCATABLE :: status_beginning(:), status_end(:)
 
 ! status_beginning=0 : Track emerges by itself
 ! status_beginning=1 : Track is fragment of splitting event
@@ -78,15 +81,66 @@ CHARACTER (len=90), PARAMETER   :: output2_filename = "irt_tracks_nohead_output.
 !CHARACTER (len=90), PARAMETER   :: output4_filename = "irt_tracks_nohead_end_output.txt"
 !CHARACTER (len=90), PARAMETER   :: output5_filename = "irt_tracks_nohead_maxarea_output.txt"
 
+CALL load_irt_parameters()
+
 OPEN(10,FILE=trim(input_filename),FORM='formatted', ACTION='read')
 OPEN(20,FILE=trim(output_filename),FORM='formatted', ACTION='write', RECL=4096)
 ! This file is sorted as text before irt_trackmask reads it. Some compilers
 ! otherwise wrap list-directed records at 80 columns, turning one track row
 ! into multiple physical lines and corrupting the external sort.
 OPEN(30,FILE=trim(output2_filename),FORM='formatted', ACTION='write', RECL=4096)
-!OPEN(40,FILE=trim(output3_filename),FORM='formatted', ACTION='write') !temporary
-!OPEN(50,FILE=trim(output4_filename),FORM='formatted', ACTION='write')
-!OPEN(60,FILE=trim(output5_filename),FORM='formatted', ACTION='write')
+
+! Pre-scan object table to size concurrent active tracks dynamically.
+max_cells_per_step = 0
+cur_step_cells = 0
+prev_scan_ts = -1
+DO
+  READ(10,*,IOSTAT=ios) cell_timestep0, cell_id0
+  IF (ios < 0) EXIT
+  IF (ios > 0) THEN
+    WRITE(ERROR_UNIT, '(A)') 'ERROR: failed to read irt_objects_output.txt'
+    ERROR STOP 1
+  ENDIF
+  IF (cell_id0 == 0) CYCLE
+  IF (cell_timestep0 /= prev_scan_ts) THEN
+    IF (cur_step_cells > max_cells_per_step) max_cells_per_step = cur_step_cells
+    prev_scan_ts = cell_timestep0
+    cur_step_cells = 1
+  ELSE
+    cur_step_cells = cur_step_cells + 1
+  ENDIF
+ENDDO
+IF (cur_step_cells > max_cells_per_step) max_cells_per_step = cur_step_cells
+REWIND(10)
+
+max_tracks_alloc = MAX(256, 2 * max_cells_per_step + 64)
+max_len_alloc = MAX(64, time_steps + 2)
+
+ALLOCATE(cell_timestep(max_len_alloc, max_tracks_alloc))
+ALLOCATE(cell_id(max_len_alloc, max_tracks_alloc))
+ALLOCATE(cell_number(max_len_alloc, max_tracks_alloc))
+ALLOCATE(cell_age1(max_len_alloc, max_tracks_alloc))
+ALLOCATE(cell_age2(max_len_alloc, max_tracks_alloc))
+ALLOCATE(totarea(max_len_alloc, max_tracks_alloc))
+ALLOCATE(field_mean(max_len_alloc, max_tracks_alloc, n_fields+1))
+ALLOCATE(field_min(max_len_alloc, max_tracks_alloc, n_fields+1))
+ALLOCATE(field_max(max_len_alloc, max_tracks_alloc, n_fields+1))
+ALLOCATE(xfirst(max_len_alloc, max_tracks_alloc))
+ALLOCATE(xlast(max_len_alloc, max_tracks_alloc))
+ALLOCATE(yfirst(max_len_alloc, max_tracks_alloc))
+ALLOCATE(ylast(max_len_alloc, max_tracks_alloc))
+ALLOCATE(lfl(max_len_alloc, max_tracks_alloc))
+ALLOCATE(slfl(max_len_alloc, max_tracks_alloc))
+ALLOCATE(lbl(max_len_alloc, max_tracks_alloc))
+ALLOCATE(slbl(max_len_alloc, max_tracks_alloc))
+ALLOCATE(center_of_mass_x(max_len_alloc, max_tracks_alloc))
+ALLOCATE(center_of_mass_y(max_len_alloc, max_tracks_alloc))
+ALLOCATE(velocity_x(max_len_alloc, max_tracks_alloc))
+ALLOCATE(velocity_y(max_len_alloc, max_tracks_alloc))
+ALLOCATE(actual_cell_number(max_tracks_alloc))
+ALLOCATE(next_cell_number(max_tracks_alloc))
+ALLOCATE(track_length(max_tracks_alloc))
+ALLOCATE(status_beginning(max_tracks_alloc), status_end(max_tracks_alloc))
 
 track_length=0 ! set all tracks to the beginning
 counter=0
@@ -152,13 +206,13 @@ ENDIF
 ! If cell_number0 terminates tracks because of a merging event...
 IF (status_backward .EQ. 2) THEN
   ! Find the tracks which have cell_number0 as successors
-  DO i=1,max_no_of_tracks
+  DO i=1,max_tracks_alloc
     IF (next_cell_number(i) .EQ. cell_number0) THEN
       ! terminate the track i
       IF (track_length(i) .GT. 0) THEN
         ! Mark this case with a value of 1 for status_end(i): Merging event
         status_end(i) = 1
-        CALL write_output(max_length_of_track,longest_track,counter,n_fields, track_length(i), &
+        CALL write_output(max_len_alloc,longest_track,counter,n_fields, track_length(i), &
                     cell_timestep(:,i),cell_id(:,i),cell_number(:,i), &
                     cell_age1(:,i),cell_age2(:,i),totarea(:,i), &
                     field_mean(:,i,:),field_min(:,i,:),field_max(:,i,:), &
@@ -176,13 +230,13 @@ ENDIF
 ! If cell_number0 continues a track, it could terminate smaller ones, dependent on termination sensitivity
 IF (status_backward .EQ. 1) THEN
   ! find out if there is a predecessor
-  DO i=1,max_no_of_tracks
+  DO i=1,max_tracks_alloc
     IF (next_cell_number(i) .EQ. cell_number0 .AND. actual_cell_number(i) .NE. largest_backward_link) THEN
       ! terminate the cell i
       IF (track_length(i) .GT. 0) THEN
         ! Mark this case with a value of 1 for status_end(i): Merging event
         status_end(i) = 1
-        CALL write_output(max_length_of_track,longest_track,counter,n_fields, track_length(i), &
+        CALL write_output(max_len_alloc,longest_track,counter,n_fields, track_length(i), &
                     cell_timestep(:,i),cell_id(:,i),cell_number(:,i), &
                     cell_age1(:,i),cell_age2(:,i),totarea(:,i), &
                     field_mean(:,i,:),field_min(:,i,:),field_max(:,i,:), &
@@ -200,11 +254,11 @@ ENDIF
 ! Continuation of a track?
 IF (status_backward .EQ. 1) THEN
   ! find the track to which the cell belongs to
-  DO i=1,max_no_of_tracks
+  DO i=1,max_tracks_alloc
     IF (next_cell_number(i) .EQ. cell_number0 .AND. &
         actual_cell_number(i) .EQ. largest_backward_link .AND. track_length(i) .GT. 0) EXIT
   ENDDO
-  IF (i .GT. max_no_of_tracks) THEN
+  IF (i .GT. max_tracks_alloc) THEN
     ! No track found. --> This cell initiates a new track which is a fragment of a splitting event
     ! Mark this case with a value of -2
     status_backward=-2
@@ -212,9 +266,9 @@ IF (status_backward .EQ. 1) THEN
   ENDIF
   track_length(i)=track_length(i)+1
   j=track_length(i)
-  IF (j .GE. max_length_of_track) THEN
-    WRITE (*,*) 'ERROR: track too long, increase max_length_of_track!'
-    STOP
+  IF (j .GE. max_len_alloc) THEN
+    WRITE (ERROR_UNIT,*) 'ERROR: track too long, exceeds allocated max_len_alloc!'
+    ERROR STOP 1
   ENDIF
   actual_cell_number(i)=cell_number0
   next_cell_number(i)=largest_forward_link
@@ -243,7 +297,7 @@ IF (status_backward .EQ. 1) THEN
   IF (status_forward .NE. 1) THEN ! track terminates
     status_end(i)=status_forward
     ! write output
-    CALL write_output(max_length_of_track,longest_track,counter,n_fields, track_length(i), &
+    CALL write_output(max_len_alloc,longest_track,counter,n_fields, track_length(i), &
               cell_timestep(:,i),cell_id(:,i),cell_number(:,i), &
               cell_age1(:,i),cell_age2(:,i),totarea(:,i), &
               field_mean(:,i,:),field_min(:,i,:),field_max(:,i,:), &
@@ -262,12 +316,12 @@ ENDIF
 IF (status_backward .NE. 1) THEN
 !IF (status_backward .NE. 1 .AND. status_forward .EQ. 1) THEN
   ! find first free track space
-  DO i=1,max_no_of_tracks
+  DO i=1,max_tracks_alloc
     IF (track_length(i) .EQ. 0) EXIT
   ENDDO
-  IF (i .GT. max_no_of_tracks) THEN
-    WRITE (*,*) 'ERROR: no free track space, increase max_no_of_tracks!'
-    STOP
+  IF (i .GT. max_tracks_alloc) THEN
+    WRITE (ERROR_UNIT,*) 'ERROR: no free track space!'
+    ERROR STOP 1
   ENDIF
   actual_cell_number(i)=cell_number0
   next_cell_number(i)=largest_forward_link
@@ -305,7 +359,7 @@ IF (status_backward .NE. 1) THEN
     no_of_tracks=no_of_tracks+1
   ELSE ! track is only one timestep long, write immediately
     status_end(i)=status_forward
-    CALL write_output(max_length_of_track,longest_track,counter,n_fields, 1, &
+    CALL write_output(max_len_alloc,longest_track,counter,n_fields, 1, &
               cell_timestep(:,i),cell_id(:,i),cell_number(:,i), & 
               cell_age1(:,i),cell_age2(:,i),totarea(:,i), &
               field_mean(:,i,:),field_min(:,i,:),field_max(:,i,:), &
@@ -318,8 +372,8 @@ ENDIF
 
 ! debug
 IF (.NOT. cell_used) THEN ! should never happen
-  WRITE(*,*) "Cell not assigned to any track!"
-  WRITE(*,*) cell_timestep0,cell_id0,cell_number0,cell_age10,cell_age20,totarea0, &
+  WRITE(ERROR_UNIT,*) "Cell not assigned to any track!"
+  WRITE(ERROR_UNIT,*) cell_timestep0,cell_id0,cell_number0,cell_age10,cell_age20,totarea0, &
                    field_mean0(:),field_min0(:),field_max0(:), &
                    xfirst0,xlast0,yfirst0,ylast0,center_of_mass_x0, &
                    center_of_mass_y0,velocity_x0,velocity_y0, &
@@ -327,7 +381,7 @@ IF (.NOT. cell_used) THEN ! should never happen
                    second_largest_forward_link,second_largest_forward_link_size, &
                    largest_backward_link,largest_backward_link_size, &
                    second_largest_backward_link,second_largest_backward_link_size
-  STOP
+  ERROR STOP 1
 ENDIF
 
 ! end main loop
@@ -336,15 +390,10 @@ ENDDO
 200 CONTINUE
 
 ! write out all remaining tracks
-DO i=1,max_no_of_tracks
+DO i=1,max_tracks_alloc
   IF (track_length(i) .GT. 0) THEN
     status_end(i) = -1    ! irregular termination
-    !CALL write_output(max_length_of_track,longest_track,counter,n_fields, &
-    !    	track_length(i),cell_timestep(:,i),cell_age(:,i),cell_number(:,i),cell_id(:,i),&
-    !		status_beginning(i),status_end(i),totarea(:,i), &
-    !		field_mean(:,i,:),field_min(:,i,:),field_max(:,i,:), &
-    !		center_of_mass_x(:,i),center_of_mass_y(:,i),velocity_x(:,i),velocity_y(:,i))
-    CALL write_output(max_length_of_track,longest_track,counter,n_fields, track_length(i), &
+    CALL write_output(max_len_alloc,longest_track,counter,n_fields, track_length(i), &
               cell_timestep(:,i),cell_id(:,i),cell_number(:,i), &
               cell_age1(:,i),cell_age2(:,i),totarea(:,i), &
 	      field_mean(:,i,:),field_min(:,i,:),field_max(:,i,:), &

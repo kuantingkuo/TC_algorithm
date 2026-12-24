@@ -2,18 +2,22 @@ name: forge
 channels:
   - conda-forge
 dependencies:
-  - python=3.10
-  - numpy=1.26.4
+  - python>=3.10,<3.15
+  - numpy>=1.26
   - scipy
-  - xarray=2025.6.1
-  - dask=2025.5.1
-  - netcdf4=1.7.2
-  - numba=0.61.2
-  - windspharm=2.0.0
-  - pyyaml=6.0.2
+  - xarray>=2024.11
+  - dask
+  - netcdf4
+  - numba
+  - windspharm>=2.0
+  - pyyaml>=6.0
   - h5netcdf
   - h5py
-  - zarr>=2,<3
-  - numcodecs
   - cftime
   - pytest
+  # Optional Zarr preprocessing backend:
+  # - zarr
+  # - numcodecs
+  # Optional self-contained Fortran + NetCDF-Fortran toolchain (for machines without HPC modules):
+  # - gfortran
+  # - netcdf-fortran

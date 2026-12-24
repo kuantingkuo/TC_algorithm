@@ -1,0 +1,24 @@
+# TaiESM Talim hindcast experiment (12 independent case/initialization targets).
+# Combine with --site forerunner1 and --user-config (for case_path, output_path, account).
+cases:
+  - f02.F2000.Tai-Talim.CAPT.hi01
+  - f02.F2000.Tai-Talim-UP.CAPT.hi11
+initializations:
+  - hist.0907
+  - hist.0908
+  - hist.0909
+  - hist.0910
+  - hist.0911
+  - hist.0912
+file_pattern: "cam.h1.*.nc"
+invert_vorticity_SH: true
+
+dataset:
+  adapter: cesm_hybrid
+  # Each directory is an independent hindcast initialization.
+  # Select h1 explicitly; h2 contains flux diagnostics on overlapping timestamps.
+  atmosphere: "{root}/{case}/atm/{initialization}/{case}.cam.h1.*.nc"
+  # Filenames contain ISO dates, so name order is chronological. Require and use
+  # only the first seven daily files; later stray files belong to another run.
+  first_files: 7
+  rename: {}

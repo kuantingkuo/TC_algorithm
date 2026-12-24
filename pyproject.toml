@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tc-algorithm"
+version = "0.2.0"
+description = "Portable tropical cyclone detection, IRT tracking, and lifetime filtering workflow"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "xarray>=2024.11",
+    "dask>=2024.1",
+    "netCDF4>=1.6",
+    "h5netcdf>=1.3",
+    "h5py>=3.10",
+    "numba>=0.59",
+    "windspharm>=2.0",
+    "PyYAML>=6.0",
+    "cftime>=1.6",
+]
+
+[project.optional-dependencies]
+zarr = ["zarr>=2.16", "numcodecs>=0.12"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+tcflow = "tcflow.__main__:main"
+
+[tool.setuptools]
+py-modules = ["tc_algorithm", "tc_detection", "TC_lifetime", "utils"]
+
+[tool.setuptools.packages.find]
+include = ["tcflow*"]

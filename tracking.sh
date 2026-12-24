@@ -7,4 +7,17 @@ export PYTHONNOUSERSITE=1
 export PYTHONPATH="${SCRIPT_DIR}"
 CASE_ARGS=()
 [ -z "${1:-}" ] || CASE_ARGS=(--case "$1")
-exec conda run --no-capture-output -n forge python -m tcflow.stages track --config "${TC_CONFIG:-${CONFIG_FILE:-${SCRIPT_DIR}/config.yaml}}" "${CASE_ARGS[@]}"
+CFG_PATH="${TC_CONFIG:-${CONFIG_FILE:-${SCRIPT_DIR}/config.yaml}}"
+if [ -n "${TC_PYTHON:-}" ]; then
+  exec "${TC_PYTHON}" -m tcflow.stages track --config "${CFG_PATH}" "${CASE_ARGS[@]}"
+elif command -v conda >/dev/null 2>&1; then
+  exec conda run --no-capture-output -n "${TC_ENV_NAME:-forge}" python -m tcflow.stages track --config "${CFG_PATH}" "${CASE_ARGS[@]}"
+elif command -v mamba >/dev/null 2>&1; then
+  exec mamba run --no-capture-output -n "${TC_ENV_NAME:-forge}" python -m tcflow.stages track --config "${CFG_PATH}" "${CASE_ARGS[@]}"
+elif command -v micromamba >/dev/null 2>&1; then
+  exec micromamba run -n "${TC_ENV_NAME:-base}" python -m tcflow.stages track --config "${CFG_PATH}" "${CASE_ARGS[@]}"
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 -m tcflow.stages track --config "${CFG_PATH}" "${CASE_ARGS[@]}"
+else
+  exec python -m tcflow.stages track --config "${CFG_PATH}" "${CASE_ARGS[@]}"
+fi

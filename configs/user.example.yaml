@@ -1,14 +1,36 @@
-# Copy outside the tracked examples and fill with your own paths and allocation.
+# Copy outside the tracked examples (or to gitignored config.local.yaml)
+# and fill with your own paths, environment, and allocation.
 case_path: /absolute/path/to/input
 output_path: /absolute/path/to/output
 runtime:
+  # Supported env_manager values: conda, mamba, micromamba, none
+  env_manager: conda
+  env_name: forge
+  # env_prefix: /absolute/path/to/shared/conda-env
+  # env_executable: /absolute/path/to/conda
+  # python_executable: /absolute/path/to/venv/bin/python  # required when env_manager: none
   cpus: 8
-  # compiler: ifx
+  detection_workers: auto
+  detection_parallel_point_budget: 25000000
+  preproc_format: netcdf
+  # Disable HDF5 file locking by default for multi-worker reads on Lustre/GPFS/NFS.
+  hdf5_file_locking: false
+  # compiler: gfortran  # or ifort, ifx, flang, flang-new, nvfortran, ftn
+  # compiler_flags: null  # compiler-specific -O2 defaults
   # load_modules: [your-compiler-module, your-compatible-netcdf-fortran-module]
+  # module_init: /path/to/module/initialization.sh
+  # module_use: /path/to/modulefiles
   # nf_config: nf-config
   # nc_config: nc-config
-  # scratch_root: /absolute/path/to/scratch
+  # Runtime environment variables such as $SLURM_TMPDIR are expanded on the compute node.
+  # scratch_root: $SLURM_TMPDIR
   # irt_build_cache_root: /absolute/path/to/shared/build-cache
 scheduler:
   account: null
   partition: null
+  # require_account: false    # allow omitting --account on clusters with default accounts
+  # require_partition: false  # allow omitting --partition on clusters with default partitions
+  # memory: null              # omit --mem on partitions that forbid it
+  # extra_sbatch:
+  #   - --exclusive
+  #   - --constraint=avx512

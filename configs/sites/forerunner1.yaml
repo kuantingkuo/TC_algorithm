@@ -1,34 +1,12 @@
-# F1 deployment for the TaiESM Talim experiments.
+# Forerunner 1 (F1) site profile.
 # Official manual: https://man.twcc.ai/@f1-manual/manual
-cases:
-  - f02.F2000.Tai-Talim.CAPT.hi01
-  - f02.F2000.Tai-Talim-UP.CAPT.hi11
-initializations:
-  - hist.0907
-  - hist.0908
-  - hist.0909
-  - hist.0910
-  - hist.0911
-  - hist.0912
-case_path: /work1/j07hcl00/taiesm_work/archive
-output_path: /work1/eddie7824/track_output
-file_pattern: "cam.h1.*.nc"
-invert_vorticity_SH: true
-
-dataset:
-  adapter: cesm_hybrid
-  # Each directory is an independent hindcast initialization.
-  # Select h1 explicitly; h2 contains flux diagnostics on overlapping timestamps.
-  atmosphere: "{root}/{case}/atm/{initialization}/{case}.cam.h1.*.nc"
-  # Filenames contain ISO dates, so name order is chronological. Require and use
-  # only the first seven daily files; later stray files belong to another run.
-  first_files: 7
-  rename: {}
-
+# Combine with an experiment config (e.g. configs/experiments/taiesm_talim_f1.yaml)
+# and a --user-config file supplying case_path, output_path, scheduler.account,
+# and optional runtime.env_executable / scratch_root.
 runtime:
   env_manager: conda
   env_name: forge
-  env_executable: /work1/eddie7824/miniconda3/bin/conda
+  # env_executable: /work1/YOUR_USER/miniconda3/bin/conda
   cpus: 112
   # Cap simultaneous windspharm work by horizontal grid size. On a 768x1152
   # grid, floor(25,000,000 / 884,736) selects 28 processes.
@@ -42,23 +20,13 @@ runtime:
     - rcec/stack-impi
     - netcdf-fortran
   compiler: ifort
-  compiler_flags: >-
-    -no-wrap-margin
-    -mcmodel=large
-    -check bounds
-    -debug all
-    -traceback
-    -g
-    -shared-intel
-    -free
-    -heap-arrays 10
+  compiler_flags: null
   nf_config: nf-config
   nc_config: nc-config
 
 scheduler:
   backend: slurm
-  account: MST113255
-  # Twelve array elements exceed development's two-job submission limit.
+  account: null
   # ct112 accepts 1-112 cores per job and up to 32 submitted jobs per user.
   partition: ct112
   qos: normal

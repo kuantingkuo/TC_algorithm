@@ -73,6 +73,46 @@ def test_periodic_velocity_and_positive_lifetime(tmp_path):
     # input snapshots. Preserve this end-of-series behavior in the port.
     assert (out/'TC.txt').read_text() == 'Total TCs = 1\nLife-Time average = 47.0\n'
     assert build(irt_params(ds),cfg,out) == directory
+    # A different time_steps dataset reuses the exact same compiled binary cache!
+    ds_short = make_data(4)
+    out_short = tmp_path / 'output' / 'short'
+    assert build(irt_params(ds_short), cfg, out_short) == directory
+    assert (out_short / 'irt_parameters.nml').is_file()
+
+
+def test_fortran_netcdf_error_exits_nonzero_and_scratch_root_works(tmp_path):
+    from tcflow.build import toolchain, netcdf_roundtrip
+    cfg = configuration(tmp_path)
+    tc = toolchain(cfg['runtime'])
+    netcdf_roundtrip(tmp_path / 'probe' if (tmp_path / 'probe').mkdir() or True else tmp_path, cfg['runtime'], tc)
+
+    # Verify tracking works with a separate scratch_root.
+    ds = make_data(48)
+    source = tmp_path / 'atmosphere.nc'
+    ds.to_netcdf(source)
+    cfg.update(case='scratch_case', dataset={'adapter': 'cesm_hybrid', 'rename': {}, 'atmosphere': str(source)})
+    cfg['runtime']['scratch_root'] = str(tmp_path / 'separate_scratch')
+    out = tmp_path / 'output' / 'scratch_case'
+    cfg['output_path'] = str(out)
+    cfg['_work_dir'] = str(tmp_path / 'separate_scratch' / 'tc-scratch_case')
+    out.mkdir(parents=True)
+    mask = np.zeros((48, 91, 180), dtype='uint8')
+    for t in range(48):
+        mask[t, 50, [(1 - t + i) % 180 for i in (-1, 0, 1)]] = 1
+    xr.Dataset({'TC': (('time', 'lat', 'lon'), mask)},
+               coords={n: ds[n] for n in ('time', 'lat', 'lon')}).to_netcdf(out / 'scratch_case.TC.nc')
+    directory = build(irt_params(ds), cfg, out)
+    track(cfg)
+    assert (out / 'irt_tracks_mask.dat').is_file()
+
+    # Verify missing/corrupt TC.nc makes irt_objects_release.x exit non-zero (no silent exit 0).
+    bad_dir = tmp_path / 'bad_nc'
+    bad_dir.mkdir()
+    (bad_dir / 'irt_parameters.nml').write_text((out / 'irt_parameters.nml').read_text())
+    (bad_dir / 'TC.nc').write_bytes(b'not a valid netcdf file')
+    from tcflow.build import shell
+    with pytest.raises(RuntimeError, match='failed'):
+        shell(cfg['runtime'], f'{directory}/irt_objects_release.x 1', bad_dir)
 
 
 def test_concurrent_cases_netcdf_zarr_and_resume(tmp_path):

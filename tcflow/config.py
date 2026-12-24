@@ -6,18 +6,53 @@ import re
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+_ENVVAR_RE = re.compile(r'\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)')
+
 DEFAULTS = {
-    'runtime': {'cpus': 1, 'preproc_format': 'netcdf',
-                'env_manager': 'conda', 'env_name': 'forge',
-                'load_modules': [], 'compiler': 'gfortran',
-                'compiler_flags': None, 'module_purge': False,
-                'detection_parallel_point_budget': 25_000_000},
-    'scheduler': {'backend': 'local', 'time': '08:00:00',
-                  'memory': '16G', 'array_limit': 1},
-    'dataset': {'adapter': 'cesm_hybrid', 'rename': {}},
+    'runtime': {
+        'cpus': 1,
+        'preproc_format': 'netcdf',
+        'env_manager': 'conda',
+        'env_name': 'forge',
+        'load_modules': [],
+        'compiler': 'gfortran',
+        'compiler_flags': None,
+        'module_purge': False,
+        'detection_parallel_point_budget': 25_000_000,
+        'hdf5_file_locking': False,
+    },
+    'scheduler': {
+        'backend': 'local',
+        'time': '08:00:00',
+        'memory': '16G',
+        'array_limit': 1,
+        'require_account': True,
+        'require_partition': True,
+        'extra_sbatch': [],
+    },
+    'dataset': {
+        'adapter': 'cesm_hybrid',
+        'rename': {},
+        'allow_descending_lat': False,
+        'expected_interval_hours': 1,
+    },
     'initializations': [],
     'invert_vorticity_SH': True,
+    'min_lifetime_hours': 36,
 }
+
+
+def has_unexpanded_envvar(value):
+    return bool(value) and bool(_ENVVAR_RE.search(str(value)))
+
+
+def resolve_runtime_dir(value, label='scratch_root'):
+    expanded = os.path.expandvars(str(value))
+    if has_unexpanded_envvar(expanded):
+        raise RuntimeError(
+            f'Runtime environment variable in {label} is unset: {value!r}'
+        )
+    return str(Path(expanded).expanduser().resolve())
 
 
 def merge(base, override):
@@ -42,6 +77,12 @@ def safe_name(value):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', str(value)):
         raise ValueError(f'Unsafe case/run name: {value!r}')
     return str(value)
+
+
+def _positive_number(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f'{name} must be a positive number')
+    return float(value)
 
 
 def resolve(paths, overrides=None):
@@ -71,7 +112,7 @@ def resolve(paths, overrides=None):
         safe_name(value) for value in initializations
     ))
     rt = cfg['runtime']
-    if not re.fullmatch(r'[1-9][0-9]*', str(rt['cpus'])):
+    if isinstance(rt['cpus'], bool) or not re.fullmatch(r'[1-9][0-9]*', str(rt['cpus'])):
         raise ValueError('runtime.cpus must be a positive integer')
     rt['cpus'] = int(rt['cpus'])
     detection_workers = rt.get('detection_workers')
@@ -92,38 +133,76 @@ def resolve(paths, overrides=None):
             'runtime.detection_parallel_point_budget must be a positive integer'
         )
     rt['detection_parallel_point_budget'] = int(point_budget)
+    if not isinstance(rt.get('hdf5_file_locking', False), bool):
+        raise ValueError('runtime.hdf5_file_locking must be a boolean')
     for field in ('load_modules', 'python_modules'):
         if field in rt and (not isinstance(rt[field], list) or not all(isinstance(v, str) for v in rt[field])):
             raise ValueError(f'runtime.{field} must be a list of module names')
     if not isinstance(cfg.get('invert_vorticity_SH'), bool):
         raise ValueError('invert_vorticity_SH must be a boolean')
+    cfg['min_lifetime_hours'] = _positive_number(cfg.get('min_lifetime_hours', 36), 'min_lifetime_hours')
     window = cfg.get('time_range')
     if window is not None and (not isinstance(window, list) or len(window) != 2 or not all(isinstance(v, str) for v in window)):
         raise ValueError('time_range must be two quoted date/time strings')
     if not isinstance(cfg['dataset'].get('rename'), dict):
         raise ValueError('dataset.rename must be a mapping')
+    if not isinstance(cfg['dataset'].get('allow_descending_lat', False), bool):
+        raise ValueError('dataset.allow_descending_lat must be a boolean')
+    cfg['dataset']['expected_interval_hours'] = _positive_number(
+        cfg['dataset'].get('expected_interval_hours', 1),
+        'dataset.expected_interval_hours',
+    )
     first_files = cfg['dataset'].get('first_files')
     if first_files is not None:
         if isinstance(first_files, bool) or not re.fullmatch(r'[1-9][0-9]*', str(first_files)):
             raise ValueError('dataset.first_files must be a positive integer')
         cfg['dataset']['first_files'] = int(first_files)
-    if rt.get('env_manager') in ('conda', 'micromamba') and not rt.get('env_name'):
-        raise ValueError('runtime.env_name is required')
-    if cfg['scheduler']['backend'] not in ('local', 'slurm'):
+    env_manager = rt.get('env_manager', 'conda')
+    if env_manager not in ('conda', 'mamba', 'micromamba', 'none'):
+        raise ValueError("runtime.env_manager must be 'conda', 'mamba', 'micromamba', or 'none'")
+    if env_manager in ('conda', 'mamba', 'micromamba') and not (rt.get('env_name') or rt.get('env_prefix')):
+        raise ValueError('runtime.env_name or runtime.env_prefix is required')
+    sched = cfg['scheduler']
+    if sched['backend'] not in ('local', 'slurm'):
         raise ValueError('scheduler.backend must be local or slurm')
-    if cfg['dataset']['adapter'] != 'cesm_hybrid':
-        raise ValueError('Only cesm_hybrid is validated; other vertical coordinates need an adapter')
+    for flag in ('require_account', 'require_partition'):
+        if not isinstance(sched.get(flag, True), bool):
+            raise ValueError(f'scheduler.{flag} must be a boolean')
+    extra_sbatch = sched.get('extra_sbatch')
+    if extra_sbatch is None:
+        sched['extra_sbatch'] = []
+    elif not isinstance(extra_sbatch, list) or not all(
+        isinstance(item, str) and '\n' not in item and '\r' not in item for item in extra_sbatch
+    ):
+        raise ValueError('scheduler.extra_sbatch must be a list of single-line strings')
+    if cfg['dataset']['adapter'] not in ('cesm_hybrid', 'pressure_levels'):
+        raise ValueError("dataset.adapter must be 'cesm_hybrid' or 'pressure_levels'")
     if rt['preproc_format'] not in ('netcdf', 'zarr'):
         raise ValueError('runtime.preproc_format must be netcdf or zarr')
     if not cfg.get('output_path'):
         raise ValueError('Set output_path')
-    # Resolve paths at preparation time, never in the batch job working directory.
+    # Resolve preparation-time paths, expanding ~ and environment variables.
     for key in ('case_path', 'output_path'):
         if cfg.get(key):
             cfg[key] = str(Path(os.path.expandvars(cfg[key])).expanduser().resolve())
-    for key in ('scratch_root', 'irt_build_cache_root', 'module_use'):
+    for key in ('irt_build_cache_root', 'module_use', 'module_init', 'env_prefix'):
         if rt.get(key):
             rt[key] = str(Path(os.path.expandvars(rt[key])).expanduser().resolve())
+    for key in ('env_executable', 'python_executable'):
+        if rt.get(key):
+            expanded = os.path.expandvars(str(rt[key]))
+            if os.path.sep in expanded or expanded.startswith('~'):
+                rt[key] = str(Path(expanded).expanduser().resolve())
+            else:
+                rt[key] = expanded
+    if rt.get('scratch_root'):
+        raw_scratch = str(rt['scratch_root'])
+        expanded_scratch = os.path.expandvars(raw_scratch)
+        if has_unexpanded_envvar(expanded_scratch):
+            # Preserve compute-node variables such as $SLURM_TMPDIR for runtime expansion.
+            rt['scratch_root'] = raw_scratch
+        else:
+            rt['scratch_root'] = str(Path(expanded_scratch).expanduser().resolve())
     if not rt.get('irt_build_cache_root'):
         rt['irt_build_cache_root'] = str(Path(cfg['output_path']) / '.build_cache')
     return cfg

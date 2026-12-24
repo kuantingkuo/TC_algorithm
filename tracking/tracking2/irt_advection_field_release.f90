@@ -4,9 +4,10 @@
 
 PROGRAM irt_advection_field
 
+USE, INTRINSIC :: ieee_arithmetic, ONLY: ieee_is_nan
 USE irt_parameters, ONLY: domainsize_x, domainsize_y, lperiodic_x, lperiodic_y, &
     n_fields, time_steps, nt_bins, nx_bins, ny_bins, max_velocity, &
-    min_cells,miss
+    min_cells, miss, load_irt_parameters
 
 IMPLICIT NONE
 
@@ -36,6 +37,8 @@ REAL                 :: no_of_data_points(nt_bins,nx_bins,ny_bins)
 INTEGER              :: nt,nx,ny
 
 INTEGER              :: srv_header(8)
+
+CALL load_irt_parameters()
 
 srv_header(1) = 1	    ! Code
 srv_header(2) = 1	    ! Level
@@ -91,7 +94,7 @@ DO
      CYCLE
    ENDIF
 
-   IF(isnan(velocity_x0) .or. isnan(velocity_y0)) THEN
+   IF (ieee_is_nan(velocity_x0) .OR. ieee_is_nan(velocity_y0)) THEN
      CYCLE
    ENDIF
    

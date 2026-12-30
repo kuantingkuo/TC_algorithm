@@ -1,5 +1,6 @@
 """Frozen runs, Slurm submission, stage receipts and safe retries."""
 from datetime import datetime, timezone
+import getpass
 import hashlib
 import importlib.metadata
 import json
@@ -14,9 +15,20 @@ import uuid
 from .config import ROOT, safe_name, write, load, has_unexpanded_envvar, resolve_runtime_dir
 from .inputs import file_manifest, validate
 from .build import FORTRAN_SOURCES, module_setup
-from .locking import LockBusyError, portable_lock
+from .locking import LockBusyError, _is_same_host_dead, portable_lock
 
 CORE_PYTHON_FILES = ('tc_algorithm.py', 'tc_detection.py', 'TC_lifetime.py', 'utils.py')
+_TERMINAL_SLURM_STATES = frozenset({
+    'BOOT_FAIL',
+    'CANCELLED',
+    'COMPLETED',
+    'DEADLINE',
+    'FAILED',
+    'NODE_FAIL',
+    'OUT_OF_MEMORY',
+    'PREEMPTED',
+    'TIMEOUT',
+})
 
 
 def digest(path):
@@ -340,3 +352,199 @@ def execute(run_dir):
             print(f'Completed: {out}', flush=True)
     except LockBusyError:
         raise RuntimeError(f'Run is already executing: {run_dir}') from None
+
+
+def active_slurm_submissions(user=None):
+    """Query Slurm for active (running/pending/completing) jobs of the current user.
+
+    Returns (active_job_ids, active_commands, slurm_checked). Raises RuntimeError if
+    squeue is installed but fails, so clean never deletes active jobs on query errors.
+    """
+    squeue = shutil.which('squeue')
+    if not squeue:
+        return set(), set(), False
+    owner = user or os.environ.get('USER') or getpass.getuser()
+    result = subprocess.run(
+        [squeue, '-u', owner, '-h', '-o', '%A|%i|%T|%o'],
+        stdin=subprocess.DEVNULL,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f'Failed to query Slurm via squeue: {detail}')
+    active_job_ids = set()
+    active_commands = set()
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split('|', 3)
+        if len(parts) < 4:
+            continue
+        array_id, job_id, state, command = (p.strip() for p in parts)
+        state_base = state.split()[0].rstrip('+').upper() if state else ''
+        if state_base in _TERMINAL_SLURM_STATES:
+            continue
+        for token in (array_id, job_id, job_id.split('_', 1)[0]):
+            if token:
+                active_job_ids.add(token)
+        if command:
+            active_commands.add(command)
+            try:
+                active_commands.add(str(Path(command).expanduser().resolve()))
+            except OSError:
+                pass
+    return active_job_ids, active_commands, True
+
+
+def _submission_has_active_lock(sub_dir):
+    runs_file = sub_dir / 'runs.json'
+    if not runs_file.is_file():
+        return False
+    try:
+        runs = json.loads(runs_file.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(runs, list):
+        return False
+    for run_path in runs:
+        if not isinstance(run_path, str):
+            continue
+        lock_path = Path(run_path) / 'work' / 'run.lock'
+        if lock_path.exists() and not _is_same_host_dead(lock_path):
+            return True
+    return False
+
+
+def _submission_has_logs(sub_dir):
+    return any(
+        child.is_file() and child.suffix in ('.out', '.err')
+        for child in sub_dir.iterdir()
+    )
+
+
+def _submission_mtime_ns(sub_dir):
+    newest = sub_dir.stat().st_mtime_ns
+    for child in sub_dir.iterdir():
+        try:
+            newest = max(newest, child.stat().st_mtime_ns)
+        except OSError:
+            pass
+    return newest
+
+
+def clean_submissions(
+    output_path,
+    dry_run=False,
+    unused_only=False,
+    keep_latest=0,
+    require_slurm_check=False,
+    user=None,
+):
+    """Remove inactive submission directories under <output_path>/submissions/.
+
+    Preserves any submission referenced by an active Slurm job or an active run.lock.
+    Never modifies case result directories under <output_path>/<case>/.
+    """
+    if isinstance(keep_latest, bool) or not isinstance(keep_latest, int) or keep_latest < 0:
+        raise ValueError('keep_latest must be a non-negative integer')
+    submissions_root = (
+        Path(os.path.expandvars(str(output_path))).expanduser().resolve() / 'submissions'
+    )
+    report = {
+        'submissions_dir': str(submissions_root),
+        'dry_run': bool(dry_run),
+        'removed': [],
+        'kept': [],
+    }
+    if not submissions_root.is_dir():
+        return report
+
+    active_job_ids, active_commands, slurm_checked = active_slurm_submissions(user=user)
+    if require_slurm_check and not slurm_checked:
+        raise RuntimeError(
+            'squeue not found on PATH; run clean on a Slurm login node '
+            'to safely verify active Slurm jobs'
+        )
+
+    entries = []
+    for child in submissions_root.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            continue
+        entries.append((_submission_mtime_ns(child), child.name, child))
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    eligible = []
+    for _, _, sub_dir in entries:
+        job_script = sub_dir / 'job.sh'
+        runs_file = sub_dir / 'runs.json'
+        if not job_script.is_file() and not runs_file.is_file():
+            report['kept'].append({
+                'path': str(sub_dir),
+                'name': sub_dir.name,
+                'reason': 'unrecognized_directory',
+            })
+            continue
+
+        is_active_slurm = False
+        if job_script.is_file():
+            script_candidates = {str(job_script), str(job_script.resolve())}
+            if script_candidates & active_commands:
+                is_active_slurm = True
+        meta_file = sub_dir / 'submission.json'
+        if not is_active_slurm and meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text())
+                recorded_id = str(meta.get('slurm_job_id', '')).strip()
+                if recorded_id and (
+                    recorded_id in active_job_ids
+                    or recorded_id.split('_', 1)[0] in active_job_ids
+                ):
+                    is_active_slurm = True
+            except (OSError, ValueError):
+                pass
+        if is_active_slurm:
+            report['kept'].append({
+                'path': str(sub_dir),
+                'name': sub_dir.name,
+                'reason': 'active_slurm_job',
+            })
+            continue
+
+        if _submission_has_active_lock(sub_dir):
+            report['kept'].append({
+                'path': str(sub_dir),
+                'name': sub_dir.name,
+                'reason': 'active_run_lock',
+            })
+            continue
+
+        has_logs = _submission_has_logs(sub_dir)
+        if unused_only and has_logs:
+            report['kept'].append({
+                'path': str(sub_dir),
+                'name': sub_dir.name,
+                'reason': 'has_logs',
+            })
+            continue
+
+        eligible.append((sub_dir, has_logs))
+
+    for index, (sub_dir, has_logs) in enumerate(eligible):
+        if index < keep_latest:
+            report['kept'].append({
+                'path': str(sub_dir),
+                'name': sub_dir.name,
+                'reason': 'keep_latest',
+            })
+            continue
+        if not dry_run:
+            shutil.rmtree(sub_dir)
+        report['removed'].append({
+            'path': str(sub_dir),
+            'name': sub_dir.name,
+            'had_logs': has_logs,
+        })
+
+    return report

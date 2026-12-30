@@ -666,3 +666,203 @@ def test_lifetime_single_pass_filter_and_english_ctl(tmp_path):
     assert _format_grads_start_time(t0) == '06:00Z03SEP2017'
     assert _format_grads_tstep(6) == '6hr'
     assert _format_grads_tstep(1) == '1hr'
+
+
+def test_clean_submissions_preserves_active_slurm_and_locks(tmp_path, monkeypatch):
+    import socket
+    from tcflow.workflow import clean_submissions
+
+    out = tmp_path / 'out'
+    subs = out / 'submissions'
+
+    def make_sub(name, mtime, *, runs=None, with_log=False, job_id=None, recognized=True):
+        d = subs / name
+        d.mkdir(parents=True)
+        if recognized:
+            (d / 'job.sh').write_text('#!/bin/bash\n')
+            (d / 'runs.json').write_text(json.dumps(runs or []))
+        if with_log:
+            (d / '999_0.out').write_text('done\n')
+        if job_id is not None:
+            (d / 'submission.json').write_text(json.dumps({'slurm_job_id': job_id}))
+        for p in list(d.iterdir()) + [d]:
+            os.utime(p, (mtime, mtime))
+        return d
+
+    run_live = out / 'case_live'
+    (run_live / 'work').mkdir(parents=True)
+    (run_live / 'work' / 'run.lock').write_text(json.dumps({
+        'pid': os.getpid(),
+        'hostname': socket.gethostname(),
+    }))
+
+    run_dead = out / 'case_dead'
+    (run_dead / 'work').mkdir(parents=True)
+    (run_dead / 'work' / 'run.lock').write_text(json.dumps({
+        'pid': 99999999,
+        'hostname': socket.gethostname(),
+    }))
+
+    sub_active_cmd = make_sub('sub_active_cmd', 100)
+    sub_active_id = make_sub('sub_active_id', 200, job_id='424242')
+    sub_active_lock = make_sub('sub_active_lock', 300, runs=[str(run_live)])
+    sub_dead_lock = make_sub('sub_dead_lock', 400, runs=[str(run_dead)])
+    sub_logged = make_sub('sub_logged', 500, with_log=True)
+    sub_unused_new = make_sub('sub_unused_new', 600)
+    sub_other = make_sub('sub_other', 700, recognized=False)
+
+    monkeypatch.setattr('tcflow.workflow.shutil.which', lambda name: '/usr/bin/squeue' if name == 'squeue' else None)
+
+    def fake_run(cmd, **kwargs):
+        stdout = (
+            f'111111|111111|RUNNING|{sub_active_cmd / "job.sh"}\n'
+            f'424242|424242_0|PENDING|/some/other/path/job.sh\n'
+            f'555555|555555|COMPLETED|{sub_logged / "job.sh"}\n'
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr='')
+
+    monkeypatch.setattr('tcflow.workflow.subprocess.run', fake_run)
+
+    # Dry-run deletes nothing.
+    preview = clean_submissions(out, dry_run=True, unused_only=True)
+    assert {item['name'] for item in preview['removed']} == {'sub_dead_lock', 'sub_unused_new'}
+    kept_reasons = {item['name']: item['reason'] for item in preview['kept']}
+    assert kept_reasons == {
+        'sub_active_cmd': 'active_slurm_job',
+        'sub_active_id': 'active_slurm_job',
+        'sub_active_lock': 'active_run_lock',
+        'sub_logged': 'has_logs',
+        'sub_other': 'unrecognized_directory',
+    }
+    assert sub_dead_lock.exists() and sub_unused_new.exists()
+
+    # unused_only + keep_latest=1 removes only sub_dead_lock (oldest unused) and keeps sub_unused_new.
+    first = clean_submissions(out, dry_run=False, unused_only=True, keep_latest=1)
+    assert [item['name'] for item in first['removed']] == ['sub_dead_lock']
+    assert not sub_dead_lock.exists()
+    assert sub_unused_new.exists() and sub_logged.exists()
+
+    # Full clean removes remaining inactive submissions (logged + unused) but never active/unrecognized.
+    second = clean_submissions(out, dry_run=False, unused_only=False, keep_latest=0)
+    assert {item['name'] for item in second['removed']} == {'sub_logged', 'sub_unused_new'}
+    assert not sub_logged.exists() and not sub_unused_new.exists()
+    assert sub_active_cmd.exists() and sub_active_id.exists()
+    assert sub_active_lock.exists() and sub_other.exists()
+
+
+def test_clean_submissions_fails_safely_when_squeue_fails(tmp_path, monkeypatch):
+    from tcflow.workflow import clean_submissions
+
+    out = tmp_path / 'out'
+    sub = out / 'submissions' / 'abc'
+    sub.mkdir(parents=True)
+    (sub / 'job.sh').write_text('#!/bin/bash\n')
+
+    monkeypatch.setattr('tcflow.workflow.shutil.which', lambda name: '/usr/bin/squeue' if name == 'squeue' else None)
+    monkeypatch.setattr(
+        'tcflow.workflow.subprocess.run',
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout='', stderr='slurmctld down'),
+    )
+    with pytest.raises(RuntimeError, match='Failed to query Slurm'):
+        clean_submissions(out)
+    assert sub.exists()
+
+    monkeypatch.setattr('tcflow.workflow.shutil.which', lambda name: None)
+    with pytest.raises(RuntimeError, match='squeue not found'):
+        clean_submissions(out, require_slurm_check=True)
+    assert sub.exists()
+
+
+def test_submit_failure_rolls_back_and_success_records_job_id(dataset, tmp_path):
+    _, cfg = dataset
+    cfg['scheduler'].update(backend='slurm', account='proj', partition='cpu')
+    cfg_path = tmp_path / 'slurm.yaml'
+    write(cfg_path, cfg)
+
+    commands = tmp_path / 'bin'
+    commands.mkdir()
+    sbatch = commands / 'sbatch'
+    env = os.environ.copy()
+    env['TC_PYTHON'] = sys.executable
+    env['PATH'] = str(commands) + os.pathsep + env['PATH']
+
+    # Failing sbatch should automatically remove its newly created submission directory.
+    sbatch.write_text('#!/bin/bash\necho "bad time limit" >&2\nexit 1\n')
+    sbatch.chmod(0o755)
+    failed = subprocess.run(
+        ['bash', str(ROOT / 'run.sh'), 'run', '--submit', '--config', str(cfg_path), '--backend', 'slurm'],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60,
+    )
+    assert failed.returncode != 0
+    assert 'Removed failed submission directory:' in failed.stderr
+    subs_root = Path(cfg['output_path']) / 'submissions'
+    assert list(subs_root.iterdir()) == []
+
+    # Successful sbatch should record slurm_job_id in submission.json.
+    sbatch.write_text('#!/bin/bash\necho "987654;taiwania3"\n')
+    sbatch.chmod(0o755)
+    ok = subprocess.run(
+        ['bash', str(ROOT / 'run.sh'), 'run', '--submit', '--config', str(cfg_path), '--backend', 'slurm'],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert 'Submitted batch job 987654' in ok.stdout
+    created = list(subs_root.iterdir())
+    assert len(created) == 1
+    meta = json.loads((created[0] / 'submission.json').read_text())
+    assert meta['slurm_job_id'] == '987654'
+
+
+def test_run_sh_clean_cli_without_cases(tmp_path):
+    out = tmp_path / 'out'
+    sub = out / 'submissions' / 'stale_sub'
+    sub.mkdir(parents=True)
+    (sub / 'job.sh').write_text('#!/bin/bash\n')
+    (sub / 'runs.json').write_text('[]')
+
+    env = os.environ.copy()
+    env['TC_PYTHON'] = sys.executable
+    dry = subprocess.run(
+        [
+            'bash', str(ROOT / 'run.sh'), 'clean',
+            '--config', str(ROOT / 'config.yaml'),
+            '--output-path', str(out), '--backend', 'local', '--dry-run',
+        ],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60,
+    )
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert 'Would remove 1 submission(s)' in dry.stdout
+    assert sub.exists()
+
+    real = subprocess.run(
+        [
+            'bash', str(ROOT / 'run.sh'), 'clean',
+            '--config', str(ROOT / 'config.yaml'),
+            '--output-path', str(out), '--backend', 'local',
+        ],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60,
+    )
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert 'Removed 1 submission(s)' in real.stdout
+    assert not sub.exists()
+
+
+def test_run_sh_help_lists_all_subcommands():
+    env = os.environ.copy()
+    env['TC_PYTHON'] = sys.executable
+    top = subprocess.run(
+        ['bash', str(ROOT / 'run.sh'), '--help'],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60,
+    )
+    assert top.returncode == 0, top.stdout + top.stderr
+    for cmd in ('doctor', 'inspect-input', 'prepare', 'run', 'execute', 'clean'):
+        assert cmd in top.stdout
+    assert 'Typical workflow:' in top.stdout
+
+    sub = subprocess.run(
+        ['bash', str(ROOT / 'run.sh'), 'help', 'clean'],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60,
+    )
+    assert sub.returncode == 0, sub.stdout + sub.stderr
+    assert '--unused-only' in sub.stdout
+    assert '--keep-latest' in sub.stdout

@@ -99,7 +99,11 @@ output/<case>/[<initialization>/][<run_id>/]
 Re-running `prepare` into the same directory clears stale `work/*.done.json`
 receipts and local `work/preproc/` artifacts. Use `--unique` or `--run-id` to
 keep separate runs. Intermediate `preproc` and `tracking` directories are
-removed automatically after successful completion.
+removed automatically after successful completion. Failed `run --submit`
+invocations automatically remove their newly created `submissions/<uuid>/`
+directory; to prune older inactive submission directories (while skipping any
+running/pending Slurm jobs and active `work/run.lock` files), run
+`bash run.sh clean` (`--dry-run`, `--unused-only`, `--keep-latest N`).
 
 Slurm options in `scheduler`:
 - `require_account: false` / `require_partition: false` (or `account: auto` /

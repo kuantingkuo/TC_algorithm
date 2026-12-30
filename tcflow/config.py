@@ -85,7 +85,7 @@ def _positive_number(value, name):
     return float(value)
 
 
-def resolve(paths, overrides=None):
+def resolve(paths, overrides=None, require_cases=True):
     cfg = deepcopy(DEFAULTS)
     for layer in [*(read(path) for path in paths), overrides or {}]:
         layer = deepcopy(layer)
@@ -103,7 +103,7 @@ def resolve(paths, overrides=None):
     if not isinstance(cfg['cases'], list):
         raise ValueError('cases must be a list')
     cfg['cases'] = list(dict.fromkeys(safe_name(c) for c in cfg['cases']))
-    if not cfg['cases']:
+    if require_cases and not cfg['cases']:
         raise ValueError('Set case or cases')
     initializations = cfg.get('initializations') or []
     if not isinstance(initializations, list):

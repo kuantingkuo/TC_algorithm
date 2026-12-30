@@ -6,8 +6,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 unset PYTHONHOME
 export PYTHONNOUSERSITE=1
 export PYTHONPATH="${SCRIPT_DIR}"
+export TC_PROG="${TC_PROG:-$0}"
 case "${1:-}" in
-  doctor|inspect-input|prepare|run|execute) ;;
+  -h|--help) ;;
+  help) shift; set -- "$@" --help ;;
+  doctor|inspect-input|prepare|run|execute|clean) ;;
   *) set -- prepare "$@" ;;
 esac
 
